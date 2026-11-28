@@ -8,6 +8,9 @@ them from a content checkout, which a Spellbook instance does not have.
 Source: https://github.com/demisto/content
 Commit: 1b456b190753e776c73c40be048b30989ed92b50
 Copied: 2026-10-29
+Re-verified: 2026-11-24, against 4456d48bad391685641067cb1e05cca9e48b5c39
+(demisto-sdk 1.39.15 bump). Every file below and LICENSE had the same blob
+hash upstream, so nothing was re-copied.
 
 | File | Source path in demisto/content |
 |------|--------------------------------|

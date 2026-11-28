@@ -38,8 +38,8 @@ docker pull ghcr.io/gocortexio/spellbook:latest
 
 `:latest` does not say which build you got. `spellbook --version` reports the
 commit an image was built from, so it can confirm what you are actually
-running: an image published by CI prints `1.25.9 (<commit>)`, while one built
-locally with `docker build` prints `1.25.9 (local build, unstamped)`. Images
+running: an image published by CI prints `1.25.11 (<commit>)`, while one built
+locally with `docker build` prints `1.25.11 (local build, unstamped)`. Images
 published before 1.24.0 predate the build stamp and report a bare version with
 no identifier, so match the image ID to tell those apart. The stamp cannot
 distinguish two local builds from each other: every local build is unstamped.
@@ -161,6 +161,22 @@ docker run --rm ^
 
 To validate all packs, replace `validate MyNewPack` with `validate-all`.
 
+`validate` also warns about an integration whose README (the `README.md` beside it) does not name every command it declares, which the store rejects (RM110); a tenant installs it either way, so the warning does not fail `validate`. An event collector's `-get-events` command is the one most often missing; give each command its own section, such as `### acme-get-events`. A README saved as UTF-16, as Windows PowerShell 5.1's `>` and `Out-File` write it, is read the way demisto-sdk reads it, so the commands it names are found.
+
+From 1.25.11 `validate` also fails a README beside a prompt-backed (`isllm: true`) or `isInternal` script, a shared `Scripts/README.md` beside flat scripts included (RM103), and an integration that declares two commands with the same name (IN172), which the server refuses to install; neither can be ignored in `.pack-ignore`. It warns when a prompt-backed script is not platform-only (AG101): give the script its own `marketplaces:` list with the single entry `platform`.
+
+When demisto-sdk passed, `validate` leaves out the summary it writes for a demisto/content pull request (an AG100 note and a "can be force merged" banner); when it failed, that summary names the failing codes and is shown whole. A pack's `.gitkeep` files are one `[WARN]` finding that lists their folders. To see everything, add `--verbose` (or `-v`) after the pack, or pass `-e SPELLBOOK_VERBOSE=1`; `validate-all`, `build` and `build --all` take the same flag.
+
+When the content directory is not a Git repository, `validate`, `validate-all`, `build` and `upload` create a temporary one for demisto-sdk and remove it however the run ends: passed, failed, refused or stopped with Ctrl-C. The removal is tried five times, half a second apart, because a Docker Desktop bind mount can refuse it for a moment. A repository that is still there after that is named in a `[WARN]` (`rule: sdk_git_cleanup_failed`); the run's own result stands. Delete that `.git` by hand before the next run (`Remove-Item -Recurse -Force .git` in PowerShell, `rmdir /s /q .git` in Command Prompt): it holds only Spellbook's temporary commit, and until it is gone every run takes the directory for your repository and reuses it.
+
+### Validating from a git worktree
+
+Git for Windows records a worktree's link to its repository as a Windows path (`gitdir: C:/Users/...`), and a Linux container cannot mount a path that begins with a drive letter. From a worktree, `validate`, `build`, `upload` and `--tag` therefore stop with `sdk_gitdir_unreachable`, and no extra `-v` fixes it. Run Spellbook outside Docker for that worktree (see [README_SOURCE.md](README_SOURCE.md)), or run it on a checkout that is not a worktree, such as a separate clone. A clone made with `git clone --separate-git-dir`, or any other checkout whose `.git` file names a drive-letter path, stops with the same finding for the same reason; run Spellbook outside Docker for it, or use a clone made without `--separate-git-dir`.
+
+A worktree added with `git worktree add --relative-paths` records a relative path instead. That one works in Docker when you mount the folder that holds both the worktree and the repository, with `-w` set to the worktree inside it (for example `-w /work/my-worktree` with that folder mounted at `/work`). A worktree created inside WSL records a Linux path; run Docker from the WSL shell and follow [README_LOCAL-DOCKER.md](README_LOCAL-DOCKER.md) for it.
+
+A `.git` file that git cannot read, or that does not start with `gitdir: ` and a path (an empty or garbled one, say), stops the same commands with the same finding. Committing does not help, because git cannot reach the repository through it: restore the file - `git worktree repair`, run with no path in the main repository, rewrites a worktree's (given the worktree's path, it rewrites the file but reports the broken one as an error) - fix its permissions if it cannot be read, or re-clone.
+
 ---
 
 ## Build
@@ -244,7 +260,23 @@ The bare `-e NAME` form passes the value through from your shell, so no secret
 is written into the command or your console history.
 
 Missing credentials are reported as `[INFO]`, not a failure - the command still
-confirms the instance is ready for local builds.
+confirms the instance is ready for local builds. So is a missing Git identity
+(`user.name`, `user.email`): only `bump-version --tag` and `set-version --tag`
+need one, and they check it themselves before changing anything.
+
+Credentials that are set are checked, and a problem is a `[FAIL]`. The auth ID
+must be a number and the API key the long string - a swapped pair is named as
+swapped - and neither may carry quotes or a line break (`--env-file` keeps
+quotes literally). Then `check-init` makes the same first call to the tenant
+that `upload` makes, and names the cause if it fails: rejected credentials, a
+missing auth ID, DNS, TLS, a proxy, or the console URL where the API URL
+belongs. demisto-sdk reports every one of those as "Could not connect to the
+server"; `upload` now runs the same checks before handing over to it.
+
+Settings the tenant refuses are a `[FAIL]`; no route to the tenant at all (DNS,
+proxy, TLS, timeout) is only a `[WARN]`, so `check-init && build --all` still
+runs in a CI job that builds without reaching the tenant. Pass `--insecure`
+where you would pass it to `upload`.
 
 ---
 
@@ -272,16 +304,7 @@ docker run --rm `
   ghcr.io/gocortexio/spellbook upload Packs/MyNewPack --platform
 ```
 
-Upload to XSOAR (no XSIAM_AUTH_ID or --platform flag needed):
-
-```powershell
-docker run --rm `
-  -v ${PWD}:/content `
-  -v $env:USERPROFILE\.gitconfig:/home/spellbook/.gitconfig:ro `
-  -e DEMISTO_BASE_URL `
-  -e DEMISTO_API_KEY `
-  ghcr.io/gocortexio/spellbook upload Packs/MyNewPack
-```
+With neither `--platform` nor `--xsiam`, `upload` uploads to Cortex Platform as `--platform` does, and says so in an `[INFO]` line. demisto-sdk's own default is the XSOAR marketplace, which leaves every modelling, parsing and correlation rule out of the upload, so an upload with no flag no longer goes there. `XSIAM_AUTH_ID` is required either way.
 
 ### Command Prompt
 
@@ -303,6 +326,50 @@ docker run --rm ^
   ghcr.io/gocortexio/spellbook upload Packs/MyNewPack --platform
 ```
 
+### Upload output
+
+`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, and the missing-remote notice. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `artifacts\logs\upload-<pack>\console.log` in your content folder, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. To see every line on the console as well, add `--verbose` (or `-v`) after the pack, or pass `-e SPELLBOOK_VERBOSE=1`:
+
+```powershell
+docker run --rm `
+  -v ${PWD}:/content `
+  -v $env:USERPROFILE\.gitconfig:/home/spellbook/.gitconfig:ro `
+  -e DEMISTO_BASE_URL `
+  -e DEMISTO_API_KEY `
+  -e XSIAM_AUTH_ID `
+  ghcr.io/gocortexio/spellbook upload Packs/MyNewPack --platform --verbose
+```
+
+Validation warnings are counted in one line instead of being printed again, since `validate` and `build` have shown them already:
+
+```text
+[WARN] MyNewPack: 1 validation warning (parentheses_in_correlation_name); run: spellbook validate MyNewPack for details
+```
+
+In Docker, that command is `docker run --rm -v ${PWD}:/content ghcr.io/gocortexio/spellbook validate MyNewPack` (`%cd%` in place of `${PWD}` in Command Prompt). Validation errors are always printed in full, and `--verbose` prints the warnings in full as well.
+
+### Before the upload
+
+`upload` checks two things before it contacts the tenant, with or without `--skip-validation`, because both are about what is uploaded rather than whether the content is valid:
+
+- A pack without `README.md` is refused with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1: demisto-sdk copies the file into the uploaded pack and fails every upload without it. A pack without `.pack-ignore` or `.secrets-ignore` gets one `[WARN]` naming them (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded. In PowerShell, `New-Item -ItemType File Packs\MyNewPack\README.md` creates one, and the same with `.pack-ignore` or `.secrets-ignore` in its place.
+- Every item the target marketplace will leave out is named (rule `marketplace_drops_item`): an item whose own `marketplaces` list lacks the target, and, in one finding on `pack_metadata.json`, the items that inherit a pack-level list lacking it. demisto-sdk leaves such items out without a message and reports the upload as successful. The usual case is a prompt script marked `[platform]` uploaded with `--xsiam`. A `pack_metadata.json` with no `marketplaces` array, or an empty one, is read as demisto-sdk reads it, as `[xsoar, marketplacev2]`: named under `--platform`, and nothing to report under `--xsiam`. `--strict-marketplace` turns these into errors and refuses the upload before the tenant is contacted.
+
+### When an upload fails
+
+A failed upload ends with `[FAIL] Upload failed`, names the log folder, and exits with demisto-sdk's exit code. Two causes are explained first, because each invites an immediate second upload that does not help:
+
+- `upload_interrupted`: a gateway answered in the tenant's place (`Bad Gateway`, `Service Unavailable` or `Gateway Timeout`), or the connection dropped. The tenant may still be installing the pack, or may never have received it.
+- `upload_tenant_busy`: the tenant refused the upload because another install holds its cluster lock (`state must be 'Idle' but it's 'Installing'`). Nothing from this upload was installed.
+
+In both cases, do not re-upload straight away. Check the pack's installed version in the console, wait until no install is in progress, and upload again only if the tenant does not show the version you uploaded. `upload` reads the installed version once and prints it as `[INFO]`; that read cannot show whether an install is still running, and it never turns the failure into a success.
+
+A third cause is named because it reads like a defect in the pack, and may not be one:
+
+- `upload_dry_run_failed`: the tenant refused the upload when its dry run of the install failed, with a bare error code (`Dry Run failed for pack installation, got error (38002)`). Nothing from this upload was installed. The cause is not known: no public reference explains the code, and the same unchanged content has been seen to install on a later attempt, so it can be a passing state of the tenant rather than a defect in the pack. Only that phrase is named; a dry-run refusal that gives some other cause is left as demisto-sdk reported it.
+
+Confirm in the console that the tenant shows no install in progress, then upload once more. If it fails the same way again, treat it as the tenant refusing this content and look at what changed in the pack since its last good install. No installed version is read after this one: the tenant has answered, and a version it lists would be an earlier install's. The exit code stays non-zero.
+
 ### Existing packs
 
 If you have packs created with an earlier Spellbook version, their `pack_metadata.json` `marketplaces` array may not include `"platform"`. Open each pack's `pack_metadata.json` and ensure the array reads:
@@ -317,9 +384,11 @@ If you have packs created with an earlier Spellbook version, their `pack_metadat
 
 Without `"platform"` in this array, demisto-sdk will skip every content item in the pack during a `--platform` upload.
 
+A prompt-backed script (`isllm: true`) is the exception: it must be platform-only, so give it its own `marketplaces:` list with the single entry `platform` rather than letting it inherit all three. `validate` warns about one that does not.
+
 ### Legacy XSIAM upload
 
-The older `--xsiam` flag is still accepted for tenants that have not yet migrated to the unified Cortex Platform. It maps to demisto-sdk's `--marketplace marketplacev2` and silently drops Jobs and any other content type whose parser does not list `MarketplaceV2` as supported. Prefer `--platform` whenever possible:
+The older `--xsiam` flag is still accepted for tenants that have not yet migrated to the unified Cortex Platform. It maps to demisto-sdk's `--marketplace marketplacev2` and silently drops Jobs and any other content type whose parser does not list `MarketplaceV2` as supported. Items whose own `marketplaces` list leaves out `marketplacev2`, such as prompt scripts marked `[platform]`, are named before the upload (see [Before the upload](#before-the-upload)). Prefer `--platform` whenever possible:
 
 ```powershell
 docker run --rm `
@@ -564,6 +633,11 @@ docker run -it --rm -v ${PWD}:/content `
 container an empty stdin, so the command reads end-of-file immediately and exits
 before you can paste anything - it looks as though the prompt was skipped.
 
+A console passes at most 4095 bytes of one pasted line to the container and drops
+the rest without a sign. The importers print a `[WARN]` naming a pasted line that
+reached that length; pipe long one-line content, such as minified JSON, in
+instead.
+
 ---
 
 
@@ -644,7 +718,7 @@ Replace `<command>` with any of the following:
 | Build pack | build PackName |
 | Build all | build --all |
 | Build without validation | build --all --no-validate |
-| Upload pack | upload Packs/PackName |
+| Upload pack (to Cortex Platform) | upload Packs/PackName |
 | Upload to Cortex Platform | upload Packs/PackName --platform |
 | Upload to XSIAM (legacy) | upload Packs/PackName --xsiam |
 | Upload without validation | upload Packs/PackName --platform --skip-validation |
@@ -660,7 +734,9 @@ Replace `<command>` with any of the following:
 | Apply identity sync | sync-defaults --all --apply |
 | Rename content | rename-content PackName (temporarily disabled - refuses and prints manual steps) |
 | Import correlations | summon correlation PackName (with stdin) |
+| Place an authored correlation rule | summon correlation PackName (with a YAML rule on stdin) |
 | Import data model rule | summon datamodel PackName (with stdin) |
+| Create prompt script | summon prompt PackName --name ScriptName (with stdin or --prompt-file) |
 | Generate from template | summon template intel_retrohunt PackName --set KEY=VALUE |
 | List templates | summon template --list |
 
@@ -668,7 +744,7 @@ Replace `<command>` with any of the following:
 
 ## Summon (Import and Generate Content)
 
-The summon command imports content exported from the Cortex Platform and generates content from templates.
+The summon command imports content exported from the Cortex Platform, creates prompt scripts from prompt text, and generates content from templates.
 
 ### Importing Correlation Rules
 
@@ -703,10 +779,71 @@ type exported_rules.json | docker run -i --rm ^
 ```
 
 The command:
-- Parses the JSON array of correlation rules
+- Parses the JSON array of correlation rules, or rules authored as YAML (below)
 - Removes platform-specific fields (rule_id, simple_schedule, etc.)
-- Adds required fields (global_rule_id, fromversion)
-- Creates YAML files in Packs/MyPack/CorrelationRules/
+- Adds required fields (global_rule_id, fromversion) when a rule lacks them,
+  and warns about a fromversion below the house floor (8.4.0)
+- Keeps each `xql_query` byte for byte (CRLF and CR become LF), and writes
+  long lines unfolded
+- Updates the rule's file when the pack already holds the rule (see below), or
+  creates a new file in Packs/MyPack/CorrelationRules/
+
+### Placing Authored Correlation Rules (YAML)
+
+A correlation rule authored as YAML goes through the same import: one rule as a
+mapping, several as a list, or several documents separated by `---`. Input that
+opens with `[` is read as a JSON array; anything else is read as YAML.
+
+```powershell
+Get-Content MyRule.yml | docker run -i --rm `
+  -v ${PWD}:/content `
+  ghcr.io/gocortexio/spellbook summon correlation MyPack
+```
+
+```cmd
+type MyRule.yml | docker run -i --rm ^
+  -v %cd%:/content ^
+  ghcr.io/gocortexio/spellbook summon correlation MyPack
+```
+
+(`cat MyRule.yml | docker run -i ... summon correlation MyPack` under WSL or
+Git Bash.)
+
+A file saved with Windows line endings is read as if it had Unix ones.
+
+### How a Summoned Rule Finds Its File
+
+A rule from either form is placed as given - its `xql_query` kept byte for
+byte, `//` comments, blank lines and trailing spaces included, apart from CRLF
+and CR, which become LF - and its
+identity is resolved against the pack, so summoning a revised rule, or
+re-importing a tenant export of a rule already in the pack, updates it rather
+than installing a second copy on the tenant:
+
+- a rule carrying a `global_rule_id` updates the file that holds that id,
+  whatever the file is called
+- a rule without one updates the file holding a rule of the same name, and
+  keeps that file's `global_rule_id`
+- either is reported as `[OK] <rule>: updated <file>`, and the file keeps its
+  name; a renamed rule also gets an `[INFO]` line saying so
+- a rule without a `fromversion` keeps the one the updated file has, so
+  re-importing a tenant export, which carries none, never lowers it
+- a rule matching neither is a new file, `[OK] <rule>: created <file>`, named
+  `MyPack_<rule name>.yml` (the pack prefix `validate` checks for is added
+  unless the name already starts with it, and spaces and hyphens become
+  underscores, so the name never mixes separators), and is given a
+  `global_rule_id` if
+  it carries none; it never takes the name of a file already in the folder
+  (compared without regard to case, as Windows does)
+
+A rule whose name a file in the pack holds under a different `global_rule_id`,
+an id two files already share, or a name or id repeated within one input is
+refused with an `[ERROR]`: the tenant would install one rule twice, or let two
+replace each other. `[INFO]` lines say when an id was kept from the pack or
+newly assigned, or `fromversion` kept or added. A multi-line field with a
+trailing space or a tab cannot be written as a `|` block, so it is written as
+one quoted line with a `[WARN]` naming the line to fix. A JSON array holding
+anything other than rule objects is refused whole, with nothing written.
 
 ### Importing a Data Model Rule
 
@@ -745,6 +882,72 @@ when the rule reads it. Review the inferred column types before uploading: most
 are written as `string`, and the `[WARN]` output names the columns whose type
 most likely needs correcting.
 
+### Creating a Prompt Script
+
+`summon prompt` writes a prompt-backed (LLM) script - `isllm: true` - from
+prompt text. The simplest route on Windows is a file inside the content
+directory, passed with `--prompt-file`, which needs no `-i`. It does not take a
+paste: with a console on stdin (`-it` and no `--prompt-file`) it stops with an
+`[ERROR]`, because the console passes at most 4095 bytes of one pasted line and
+drops the rest.
+
+#### PowerShell
+
+```powershell
+docker run --rm -v ${PWD}:/content `
+  ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt `
+  --pretty-name "Triage Prompt" --comment "Scores an issue." --tier Flash `
+  --prompt-file prompts/triage.txt
+```
+
+#### Command Prompt
+
+```cmd
+docker run --rm -v %cd%:/content ^
+  ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt ^
+  --prompt-file prompts/triage.txt
+```
+
+Give the path relative to the content directory, with forward slashes: the
+container cannot see `C:\...` paths. Prefer the file to a pipe for prompts.
+Windows PowerShell 5.1 sends piped text to `docker` as ASCII by default, so an
+em dash or an accented letter arrives as `?` - changed before spellbook sees
+it, where no check can catch it. A file is read as UTF-8 - Notepad's default -
+and one that is not valid UTF-8 is refused; so is piped text that is not UTF-8.
+
+`--name` becomes the folder, the file name, the id and the name, and the command
+writes `Packs/MyPack/Scripts/TriagePrompt/TriagePrompt.yml` and nothing else -
+no README, which demisto-sdk's RM103 fails on a prompt script. The prompt is
+copied word for word into a literal block: Windows line endings become LF and
+trailing line breaks are dropped, while blank lines, indentation, trailing
+spaces and tabs are kept. A prompt that would not read back exactly is refused
+rather than stored changed - for example one holding U+2028, which YAML reads as
+a line break.
+
+demisto-sdk itself changes two things when it reads and uploads the script: it
+puts quotes round a bare `=` after `simple:` at the end of a line, and turns
+`Cortex XSOAR`, and a version after it, into `Cortex`. The file keeps the prompt
+as given, and a `[WARN]` names the first line the SDK will change and what it
+will upload instead.
+
+`--tier Flash|Thinking|Pro`, `--max-output-tokens N` and `--web-search` set
+`promptConfig`; `--input`, `--input-description` and
+`--input-required`/`--input-optional` shape the one input (default `issue`,
+required, described as "The whole issue under triage. Map it to the issue.";
+Re-running over a script whose input is the other kind says so in a `[WARN]`);
+`--output-path` and `--output-description` shape the one output (default
+`<name>.Result`). The script is for the `platform` marketplace only and declares
+`fromversion` 8.15.0, the version a prompt script in this shape has been
+validated and uploaded at; `--fromversion` overrides it, and a `[WARN]` says
+when the prompt's is higher than every other item in the pack: a tenant older
+than it will not get the prompt, and the rest of the pack is unaffected.
+
+Re-running over a prompt script overwrites it, with a `[WARN]`. A name that would
+replace anything else is refused before anything is written: a code script (a
+YAML without `isllm: true`, or a folder holding `.py`, `.js` or `.ps1` files), or
+a script folder whose name differs from `--name` only in case, which on Windows
+and macOS is the same folder.
+
 ---
 
 ## Troubleshooting
@@ -777,3 +980,7 @@ If the file does not exist, configure Git first:
 git config --global user.name "Your Name"
 git config --global user.email "your.email@example.com"
 ```
+
+### demisto-sdk Python Version Warning
+
+Spellbook hides one demisto-sdk warning: google-api-core's `FutureWarning` that Google's support for the image's Python version ends within a year. It is about the image, not your content. To see it, add `-e PYTHONWARNINGS=default` to the `docker run` command, in PowerShell and Command Prompt alike.

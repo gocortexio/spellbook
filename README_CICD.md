@@ -24,8 +24,8 @@ docker pull ghcr.io/gocortexio/spellbook:latest
 
 `:latest` does not say which build you got. `spellbook --version` reports the
 commit an image was built from, so it can confirm what you are actually
-running: an image published by CI prints `1.25.9 (<commit>)`, while one built
-locally with `docker build` prints `1.25.9 (local build, unstamped)`. Images
+running: an image published by CI prints `1.25.11 (<commit>)`, while one built
+locally with `docker build` prints `1.25.11 (local build, unstamped)`. Images
 published before 1.24.0 predate the build stamp and report a bare version with
 no identifier, so match the image ID to tell those apart. The stamp cannot
 distinguish two local builds from each other: every local build is unstamped.
@@ -85,9 +85,18 @@ Later releases added more. `validate` now also refuses an empty `categories`,
 a correlation drill-down with no pipe stages, licence codes such as `C1` in an
 integration's `supportedModules`, and several
 demisto-sdk validators the default configuration never selected (`ST111`,
-`BA133`, `IN169`, `MR108` among them). It also warns when the current release
-note's headers would fail the store once the pack is merged. Each finding prints what is wrong, why it matters and the edit that
-fixes it, so the output tells you what to do rather than only what it saw.
+`BA133`, `IN169`, `MR108` among them). From 1.25.11 that includes `IN172`, two
+integration commands with the same name, which the server refuses to install,
+and `RM103`, a README beside a prompt-backed (`isllm`) or `isInternal` script,
+including a shared `Scripts/README.md` beside flat unified scripts. Neither can
+be ignored in `.pack-ignore`. It also warns, without failing the job, when
+the current release note's headers would fail the store once the pack is
+merged, when a prompt-backed script (`isllm: true`) is not platform-only, and
+when an integration's README does not name every command it declares - most
+often an event collector's `-get-events` - which the store has always
+rejected (RM110) but demisto-sdk only checks on files git reports as changed.
+Each finding prints what is wrong, why it matters and the edit that fixes it,
+so the output tells you what to do rather than only what it saw.
 
 `CONTRIBUTORS.json` no longer needs the manual line above. Set the identity
 values once in `spellbook.yaml` and carry them into existing packs:
@@ -281,18 +290,7 @@ The upload command requires credentials to authenticate with your Cortex instanc
 
 ### Upload Examples
 
-Upload a pack directory to XSOAR:
-
-```bash
-docker run --rm \
-  -v $(pwd):/content \
-  -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
-  -e DEMISTO_BASE_URL="https://your-instance.demisto.com" \
-  -e DEMISTO_API_KEY="your-api-key" \
-  ghcr.io/gocortexio/spellbook upload Packs/SamplePack
-```
-
-Upload to Cortex Platform (requires auth ID and --platform flag):
+Upload to Cortex Platform:
 
 ```bash
 docker run --rm \
@@ -315,6 +313,8 @@ docker run --rm \
   -e XSIAM_AUTH_ID="your-auth-id" \
   ghcr.io/gocortexio/spellbook upload Packs/SamplePack --platform --insecure
 ```
+
+With neither `--platform` nor `--xsiam`, `upload` uploads to Cortex Platform as `--platform` does, and says so in an `[INFO]` line. demisto-sdk's own default is the XSOAR marketplace, which leaves every modelling, parsing and correlation rule out of the upload, so an upload with no flag no longer goes there.
 
 ### Using an Environment File
 
@@ -341,20 +341,48 @@ The .env file is included in .gitignore by default to prevent accidental commits
 
 ### Upload Options
 
-- --platform - Upload to a Cortex Platform tenant (recommended; requires XSIAM_AUTH_ID)
+- --platform - Upload to a Cortex Platform tenant (recommended, and the default when neither flag is given; requires XSIAM_AUTH_ID)
 - --xsiam - Legacy XSIAM upload flag (requires XSIAM_AUTH_ID). Note: silently drops Jobs and other Platform-only content types; prefer --platform.
 - --insecure - Skip SSL certificate verification
-- --skip-validation - Skip pack validation before upload (also skips the marketplace pre-flight check)
-- --strict-marketplace - Treat a marketplace mismatch between the chosen flag (--platform/--xsiam) and the pack's pack_metadata.json `marketplaces` array as an error rather than a warning
+- --skip-validation - Skip pack validation before upload. The pre-flight checks below still run
+- --strict-marketplace - Treat the marketplace pre-flight findings - the pack's `marketplaces` array against the target, and every item the target would leave out - as errors that refuse the upload, rather than warnings
+- --verbose, -v - Show demisto-sdk's whole output, including the progress lines upload otherwise leaves out, and every validation warning in full instead of one counted line (also `-e SPELLBOOK_VERBOSE=1`)
 
-### Marketplace pre-flight check
+### Upload output
 
-Before invoking demisto-sdk, `spellbook upload` compares the chosen marketplace flag against the pack's `pack_metadata.json` `marketplaces` array and emits a grepable `[WARN]` if they do not line up:
+`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, and the missing-remote notice. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `artifacts/logs/upload-<pack>/console.log`, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. In CI the folder survives the container only if `artifacts` is mounted; on a failed upload, keep it as a job artefact or re-run with `-e SPELLBOOK_VERBOSE=1` to put everything in the job log.
 
-- `--platform` expects `"platform"` to be present.
+Validation warnings are counted in one grepable line instead of being printed again, `[WARN] <pack>: N validation warnings (<rules>); run: spellbook validate <pack> for details` (with `-c <config>` after the pack when upload was given one); a CI job that runs `validate` before `upload` already has them in full. Validation errors are always printed in full.
+
+### When an upload fails
+
+A failed upload ends with `[FAIL] Upload failed`, names the log folder, and exits with demisto-sdk's exit code, so the job fails. Two causes are explained first with a finding, because a job retried at once does not help either:
+
+- `upload_interrupted`: a gateway answered in the tenant's place (`Bad Gateway`, `Service Unavailable` or `Gateway Timeout`), or the connection dropped. The tenant may still be installing the pack, or may never have received it.
+- `upload_tenant_busy`: the tenant refused the upload because another install holds its cluster lock (`state must be 'Idle' but it's 'Installing'`). Nothing from this upload was installed.
+
+Do not re-run the upload straight away. Check the pack's installed version in the console, wait until no install is in progress, and upload again only if the tenant does not show the version you uploaded. `upload` reads the installed version once and prints it as `[INFO]`; that read cannot show whether an install is still running, and it never changes the exit code.
+
+A third cause is named because it reads like a defect in the pack, and may not be one:
+
+- `upload_dry_run_failed`: the tenant refused the upload when its dry run of the install failed, with a bare error code (`Dry Run failed for pack installation, got error (38002)`). Nothing from this upload was installed. The cause is not known: no public reference explains the code, and the same unchanged content has been seen to install on a later attempt, so it can be a passing state of the tenant rather than a defect in the pack. Only that phrase is named; a dry-run refusal that gives some other cause is left as demisto-sdk reported it.
+
+Confirm in the console that the tenant shows no install in progress, then re-run the upload once. If it fails the same way again, treat it as the tenant refusing this content and look at what changed in the pack since its last good install. No installed version is read after this one: the tenant has answered, and a version it lists would be an earlier install's. The job still fails.
+
+### Pre-flight checks
+
+Before contacting the tenant, `spellbook upload` runs two checks, with or without `--skip-validation`, because both are about what is uploaded rather than whether the content is valid.
+
+The marketplace check compares the target against the pack's `pack_metadata.json` `marketplaces` array and emits a grepable `[WARN]` if they do not line up:
+
+- `--platform` (or no flag) expects `"platform"` to be present.
 - `--xsiam` expects `"marketplacev2"` to be present.
 
-This catches the silent-drop class of bug (e.g. demisto-sdk filtering Jobs out at upload time when the pack is not tagged for the target marketplace) before the upload runs. Newly scaffolded packs already include `"platform"`, so this check mostly affects pre-existing packs. Pass `--strict-marketplace` to fail the upload instead of just warning, or `--skip-validation` to bypass the check entirely.
+A missing or empty array is read as demisto-sdk reads it, as its default `[xsoar, marketplacev2]`, so it is reported under `--platform` and not under `--xsiam`.
+
+It then names every item the target will leave out (rule `marketplace_drops_item`): an item whose own `marketplaces` list lacks the target, and, in one finding on `pack_metadata.json`, the items that inherit a pack-level list lacking it. demisto-sdk leaves such items out without a message and reports the upload as successful; the usual case is a prompt script marked `[platform]` uploaded with `--xsiam`. Newly scaffolded packs already include `"platform"`, so the pack-level check mostly affects pre-existing packs. Pass `--strict-marketplace` to make every marketplace finding an error that refuses the upload before the tenant is contacted.
+
+The pack-file check refuses a pack without `README.md` with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1, so the job fails before the tenant is contacted: demisto-sdk copies the file into the uploaded pack and fails every upload without it. It gives one `[WARN]` naming `.pack-ignore` or `.secrets-ignore` if the pack lacks either (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded.
 
 ---
 
@@ -412,9 +440,21 @@ The checkout step must include fetch-depth: 0 for demisto-sdk to work correctly:
     fetch-depth: 0
 ```
 
+[WARN] "could not remove the temporary git repository spellbook created for demisto-sdk"
+
+When the content directory is not a Git repository - a job that copies the content rather than checking it out - `validate`, `build` and `upload` create a temporary one for demisto-sdk and remove it however the step ends. One still there after five tries, half a second apart, is named in this warning (`rule: sdk_git_cleanup_failed`, carried by `validate --json`); the step's own result stands. Delete the named `.git` before the next step that runs Spellbook on the same directory, or every later step takes it for the job's repository and reuses its temporary commit.
+
 [INFO] "Could not get repository properties: Remote named 'origin' didn't exist"
 
-This warning can be safely ignored. It appears because demisto-sdk expects a specific Git remote configuration that may differ in CI environments.
+This warning can be safely ignored. It appears because demisto-sdk expects a specific Git remote configuration that may differ in CI environments. When the content directory is not a Git repository, the temporary repository Spellbook creates is given a placeholder remote, `https://spellbook.invalid/local/packs.git`, which is never contacted, so the warning does not appear.
+
+[INFO] The validate step no longer prints demisto-sdk's "Validate summary"
+
+When demisto-sdk passed, `validate`, `validate-all` and `build` leave out the summary it writes for a demisto/content pull request: the AG100 note and the "can be force merged" banner. A failure's summary, which names the failing codes, is still printed whole, and `validate --json` is unchanged. A pack's `.gitkeep` files are now one `[WARN]` finding (`rule: gitkeep_present`) rather than a line each. Add `-e SPELLBOOK_VERBOSE=1` to the `docker run` step to print everything, including the temporary Git repository Spellbook sets up when the content is not a repository.
+
+[INFO] demisto-sdk's Python version warning is missing
+
+Spellbook hides google-api-core's `FutureWarning` that Google's support for the image's Python version ends within a year. It is about the image, not your content. Add `-e PYTHONWARNINGS=default` to the `docker run` step to see it.
 
 [ERROR] Tag push does not trigger the workflow
 

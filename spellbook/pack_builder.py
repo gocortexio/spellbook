@@ -10,7 +10,9 @@ import json
 import os
 import re
 import shutil
+import stat
 import subprocess
+import sys
 import time
 import zipfile
 from pathlib import Path
@@ -22,6 +24,7 @@ import yaml
 
 from .pack_tests import run_pack_tests
 from .python_lint import run_ruff_check
+from .sdk_console import SDK_VALIDATE_PASS_PATTERNS, drop_noise
 from .version_manager import VersionManager
 from .xsiam_validator import ValidationIssue, check_docker_images, render_issue
 
@@ -40,9 +43,10 @@ SDK_DEFAULT_VALIDATIONS = [
     "PA107", "PA108", "PA111", "PA115", "PA128", "PA130", "RP101",
 ]
 
-# Validators the pinned SDK ships but its default config never selects. Each one
-# corresponds to a finding the marketplace review bot raised against a pack that
-# spellbook had already passed, so every one of these is a gap this gate had.
+# Validators the pinned SDK ships but its default config never selects. The
+# first six each correspond to a finding the marketplace review bot raised
+# against a pack that spellbook had already passed, so each was a gap this gate
+# had. IN172 and RM103 are store errors added at the 1.39.15 bump (see below).
 #
 # Enabled rather than reimplemented: BA131's valid-module vocabulary changed
 # between SDK 1.38 and 1.39, so a hand-written copy would rot against the pin.
@@ -50,16 +54,35 @@ SDK_ADDITIONAL_VALIDATIONS = [
     "ST111",   # missing `sectionorder` root key and per-parameter `section`
     "BA133",   # event collector without an isFetchEvents parameter
     "DS108",   # descriptions must end with a period
-    "RM110",   # every command must appear in the README
     "RM102",   # README and YAML must agree on context outputs
     "IN169",   # integration missing the `provider` field
     "MR108",   # modelling rule id/name must carry the required suffixes
+    "IN172",   # duplicate integration command names; the server rejects the install
+    "RM103",   # README beside an isllm or isInternal script
 ]
 
 # MR108 closes an inconsistency of our own rather than only an upstream gap.
 # `summon datamodel` already refuses to CREATE a rule whose stem breaks MR108
 # (rule_importer._validate_stem), so spellbook would not let an author write the
 # violation while happily shipping packs that already contained it.
+#
+# IN172 arrived in SDK 1.39.14 and is the one install-breaking check of that
+# release: an integration with two commands of the same name installs nowhere.
+# demisto/content's CI selects it as an error a pack cannot ignore, in both its
+# modes.
+#
+# RM103 reports a README.md the SDK resolves for a prompt-backed (`isllm`) or
+# `isInternal` script: the item's own directory, or for a flat unified
+# Scripts/script-X.yml, Scripts/README.md or Scripts/script-X_README.md. A
+# shared flat Scripts/README.md therefore fails every flat prompt or internal
+# script beside it, which is the SDK's rule and the store's: demisto/content's
+# CI selects RM103 in both modes and does not let a pack ignore it. It has no
+# git status gate, so unlike RM110 it runs under `-i`.
+#
+# RM110 (every integration command named in the README) was selected from
+# v1.25.0 and never ran: it is gated on git status ADDED or MODIFIED, and the
+# path-based run `-i` resolves to gives every item no status, so it reported
+# nothing on any pack. It is checked natively in xsiam_validator instead.
 #
 # Two upstream codes were measured and deliberately NOT selected:
 #
@@ -156,11 +179,67 @@ SDK_FINDING_LINE_PATTERN = re.compile(
 HEAD_RESOLVE_ATTEMPTS = 5
 HEAD_RESOLVE_DELAY_SECONDS = 0.5
 
+# A content directory that is a git worktree or a submodule has a .git FILE,
+# `gitdir: <path>`, naming the real git directory somewhere else. A container
+# given only the content directory does not have that path, so git fails with
+# "fatal: not a git repository: <path>", and demisto-sdk after it: validate
+# crashed on HEAD, and upload with "Reference at 'HEAD' does not exist" after
+# it had already contacted the tenant. Committing, retrying or `git init` -
+# the advice for every other git finding - cannot work here, and mounting the
+# main checkout instead of the worktree validates the wrong files, so the cause
+# is named as its own finding with the mount that fixes it. A .git file git
+# cannot follow at all - unreadable, or not `gitdir: <path>` - is this finding
+# too (unusable_gitfile), with the repair in place of a mount.
+GITDIR_UNREACHABLE_RULE = "sdk_gitdir_unreachable"
+# git for Windows writes the gitfile as `gitdir: C:/Users/...`. POSIX git reads
+# that as a relative path, and no Linux container can mount a path that begins
+# with a drive letter.
+WINDOWS_DRIVE_PATH = re.compile(r"^[A-Za-z]:[\\/]")
+
+# The 'origin' remote given to the temporary repository validate and upload
+# create. demisto-sdk reads origin whenever it builds a GitContentConfig - six
+# times a run, once per marketplace, fetching demisto/content's core-pack
+# lists - and prints "Could not get repository properties: Remote named
+# 'origin' didn't exist" each time it is missing. Those six calls pin
+# demisto/content, so the URL is read and then discarded. It must parse as
+# host/owner/repo (a local path only changes the warning's text), must not
+# contain "content" (get_content_path takes that for a fork of demisto/content
+# and changes CONTENT_PATH), and must not be demisto/content. `.invalid` never
+# resolves, so nothing can reach it. Nothing is fetched from or pushed to it.
+TEMP_REPO_ORIGIN_URL = "https://spellbook.invalid/local/packs.git"
+
+# How long to keep trying to remove the temporary repository validate and upload
+# create when the content root has none. A single rmtree, its error swallowed,
+# once left that repository in the user's content directory through a Docker
+# Desktop bind mount - after the 6th pack of a validate-all, so the other 20
+# reused its temporary commit instead of each getting a fresh one. A second run
+# of the same estate removed it every time, so this is a race the mount
+# sometimes loses rather than a permanent refusal, and is waited out like HEAD.
+TEMPORARY_GIT_REMOVE_ATTEMPTS = 5
+TEMPORARY_GIT_REMOVE_DELAY_SECONDS = 0.5
+TEMPORARY_GIT_CLEANUP_RULE = "sdk_git_cleanup_failed"
+
 # demisto-sdk colours its finding lines even into a pipe, and the escapes
 # landed in --json as `"\x1b[31mPacks/..."` paths, so they are stripped before
 # parsing. Its own switch, DEMISTO_SDK_LOG_NO_COLORS, is no fix: in 1.39.5 it
 # prints the logger's markup literally instead, `<red>Packs/...`.
 ANSI_ESCAPE_PATTERN = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+# google-api-core (2.28.0 on) warns at import time once Google's support for the
+# running Python ends within a year - for the image's 3.11 that began on
+# 2026-10-24 - and demisto-sdk imports it on every run (tools.py imports
+# google.cloud.secretmanager), so each validate and upload printed four lines a
+# content author cannot act on: the Python is the image's. Worse, the SDK logs
+# to stdout, so on an exit that logged its reason there the warning's echo was
+# the last line of stderr, and describe_sdk_failure named
+# "warnings.warn(message, FutureWarning)" as the cause.
+#
+# The module is the one that calls warnings.warn, not google.api_core or the
+# client library being imported; PYTHONWARNINGS matches it literally and
+# exactly. No message or line number, because both change on 2027-10-31 and
+# 2027-11-01. Put ahead of any inherited value, which is applied after it and so
+# wins: PYTHONWARNINGS=default brings the warning back.
+SDK_WARNING_FILTERS = "ignore::FutureWarning:google.api_core._python_version_support"
 
 # The stages validate_pack runs, as named in validate --json's failed_stages.
 STAGE_PYTHON_LINT = "python-lint"
@@ -357,6 +436,344 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
     )
 
 
+def unreachable_gitdir(content_root: Path) -> tuple[str, str] | None:
+    """Return the git directory content_root/.git names, when it is not there.
+
+    Reads the gitfile only; runs no git, so it is safe before anything else
+    touches the repository. A .git directory, no .git and a gitdir that exists
+    return None, as do an unreadable file and one with no gitdir line, which
+    unusable_gitfile judges instead.
+
+    Returns:
+        (gitdir as written, kind), kind being "worktree" for an absolute
+        `<repository>/worktrees/<name>`, "relative-worktree" for one written
+        relative to the worktree (git worktree add --relative-paths),
+        "windows-worktree" for a worktree git for Windows recorded by drive
+        letter, "windows" for any other drive-letter path (a clone made with
+        --separate-git-dir, say), and "other" for anything else, such as a
+        submodule's `../.git/modules/<name>`. None when there is nothing to
+        report.
+    """
+    dotgit = content_root / ".git"
+    if not dotgit.is_file():
+        return None
+    try:
+        lines = dotgit.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeDecodeError):
+        return None
+    first = lines[0].strip() if lines else ""
+    if not first.startswith("gitdir:"):
+        return None
+    gitdir = first[len("gitdir:"):].strip()
+    if not gitdir:
+        return None
+    # Relative to the directory holding the gitfile, as git resolves it.
+    target = Path(gitdir)
+    if not target.is_absolute():
+        target = content_root / gitdir
+    if target.exists():
+        return None
+
+    parts = gitdir.replace("\\", "/").rstrip("/").split("/")
+    # By shape first, then by path style: a relative-paths worktree is still a
+    # worktree, a submodule's gitdir is never under worktrees/, and a drive
+    # letter says where the git directory is, not what the checkout is.
+    is_worktree = len(parts) >= 3 and parts[-2] == "worktrees"
+    if WINDOWS_DRIVE_PATH.match(gitdir):
+        return gitdir, "windows-worktree" if is_worktree else "windows"
+    if is_worktree and gitdir.startswith("/"):
+        return gitdir, "worktree"
+    if is_worktree and parts[0] == "..":
+        return gitdir, "relative-worktree"
+    return gitdir, "other"
+
+
+def unusable_gitfile(content_root: Path) -> tuple[str, str] | None:
+    """Return why content_root/.git is a file git cannot follow, or None.
+
+    git follows a .git file only when it can read it and it starts with
+    exactly `gitdir: ` and a path; otherwise git stops ("invalid gitfile
+    format", "error opening"), and so does every command after it. These are
+    the files unreachable_gitdir has no gitdir to judge. Committing, the
+    advice for a repository whose HEAD does not resolve, cannot help until
+    the file is repaired, so they are named by what the file holds rather
+    than by git's error. Reads the file only, as unreachable_gitdir does.
+
+    Returns:
+        ("unreadable", the operating system's reason) or ("malformed", what
+        is wrong with its content). None for a .git directory, no .git, or a
+        gitfile git can follow, reachable or not.
+    """
+    dotgit = content_root / ".git"
+    if not dotgit.is_file():
+        return None
+    try:
+        raw = dotgit.read_bytes()
+    except OSError as error:
+        return "unreadable", error.strerror or str(error)
+    prefix = b"gitdir: "
+    if not raw.strip():
+        return "malformed", "it is empty"
+    if not raw.startswith(prefix):
+        return "malformed", "it does not start with `gitdir: `"
+    if not raw[len(prefix):].strip():
+        return "malformed", "it names no path after `gitdir: `"
+    return None
+
+
+def gitdir_unreachable_issue(
+    content_root: Path, file_path: str, consequence: str, writable: bool = False
+) -> ValidationIssue | None:
+    """Return the finding for a .git that names a git directory not there.
+
+    Or one git cannot follow at all (unusable_gitfile), checked first: git
+    reads nothing else in it, whatever its first line names.
+
+    Args:
+        content_root: The directory holding the .git.
+        file_path: Where the finding is reported (the pack, or the .git).
+        consequence: What the caller cannot do because of it.
+        writable: The caller commits and tags, so a read-only mount is not
+            enough.
+
+    Returns:
+        The sdk_gitdir_unreachable finding, or None when the .git is neither
+        a gitfile naming a missing directory nor one git cannot follow.
+    """
+    unusable = unusable_gitfile(content_root)
+    if unusable is not None:
+        problem, detail = unusable
+        repaired = (
+            "Committing cannot help: git reaches the repository through this "
+            "file, so it cannot commit either"
+        )
+        if problem == "unreadable":
+            message = f"the content directory's .git is a file git cannot read: {detail}"
+            remediation = (
+                "give the user spellbook runs as read access to .git - in "
+                "Docker, the container's user - or restore it from the "
+                f"checkout it came from. {repaired}"
+            )
+        else:
+            message = (
+                f"the content directory's .git is a file git cannot follow: "
+                f"{detail}, and git reads one only as `gitdir: <path to the "
+                f"git directory>`"
+            )
+            remediation = (
+                "restore .git from the checkout it came from - for a worktree, "
+                "running `git worktree repair` with no path in the main repository "
+                f"rewrites it - or re-clone the repository. {repaired}"
+            )
+        return ValidationIssue(
+            rule_name=GITDIR_UNREACHABLE_RULE,
+            severity="error",
+            file_path=file_path,
+            message=message,
+            consequence=consequence,
+            remediation=remediation,
+        )
+
+    found = unreachable_gitdir(content_root)
+    if found is None:
+        return None
+    gitdir, kind = found
+
+    ups = 0
+    for part in gitdir.replace("\\", "/").split("/"):
+        if part != "..":
+            break
+        ups += 1
+    levels = "one level" if ups == 1 else f"{ups} levels"
+    moved = "Outside Docker, it was moved or deleted"
+
+    if kind == "worktree":
+        repository = gitdir.rstrip("/").rsplit("/", 2)[0]
+        # Only this mount is extra and can be read-only; the others below
+        # replace the content mount, which build and upload write into. The
+        # note travels with it, so the --tag run does not repeat the validate
+        # run's read-only mount and then fail to write.
+        if writable:
+            mount = (
+                f"-v \"{repository}:{repository}\" (read-write: --tag commits "
+                f"and tags in it)"
+            )
+        else:
+            mount = (
+                f"-v \"{repository}:{repository}:ro\" (drop :ro for bump-version "
+                f"or set-version --tag, which commit and tag in it)"
+            )
+        message = (
+            f"the content directory is a git worktree whose repository is not "
+            f"reachable here: .git points to {gitdir}, which does not exist"
+        )
+        remediation = (
+            f"add the main repository's .git at the same absolute path, "
+            f"{mount}, or run "
+            f"spellbook outside Docker. Mounting the main checkout in place of "
+            f"this worktree would use the main checkout's files, not this "
+            f"worktree's. {moved}: `git worktree repair` in the main repository "
+            f"relinks a moved one"
+        )
+    elif kind == "relative-worktree":
+        message = (
+            f"the content directory is a git worktree whose repository is not "
+            f"reachable here: .git points to {gitdir}, relative to the "
+            f"worktree, which does not exist"
+        )
+        remediation = (
+            f"the repository is {levels} above the worktree, outside the "
+            f"mount: mount the directory that holds both rather than the "
+            f"worktree alone, and set -w to the worktree inside it, e.g. "
+            f"-v \"<that directory>:/work\" -w \"/work/<the worktree's path in "
+            f"it>\". {moved}: `git worktree repair` in the "
+            f"main repository relinks a moved one"
+        )
+    elif kind == "windows-worktree":
+        message = (
+            f"the content directory is a git worktree made by git for Windows: "
+            f".git points to {gitdir}, a Windows path that does not exist here"
+        )
+        remediation = (
+            "a Linux container cannot mount a drive-letter path where git "
+            "looks for it, so no -v fixes this: run spellbook outside Docker, "
+            "from source, or run it on a checkout that is not a worktree, such "
+            f"as a clone of the repository. {moved}: `git worktree repair` in "
+            "the main repository relinks a moved one"
+        )
+    elif kind == "windows":
+        # Not a worktree, so `git worktree repair` does nothing and "use a
+        # clone" may already be true: its git directory is kept outside it,
+        # by a Windows path, as `git clone --separate-git-dir` leaves it.
+        message = (
+            f"the content directory's .git points to {gitdir}, a Windows path "
+            f"that does not exist here: its git directory is kept outside the "
+            f"checkout"
+        )
+        remediation = (
+            "a Linux container cannot mount a drive-letter path where git "
+            "looks for it, so no -v fixes this: run spellbook outside Docker, "
+            "from source, or run it on a checkout whose git directory is "
+            "inside it, such as a clone made without --separate-git-dir. "
+            f"{moved}"
+        )
+    else:
+        message = (
+            f"the content directory's .git points to {gitdir}, which does not "
+            f"exist here"
+        )
+        if ups:
+            remediation = (
+                f"the path is relative and leads {levels} above this directory, "
+                f"outside the mount: mount the repository this directory belongs to (for a "
+                f"submodule, the superproject) and set -w to this directory "
+                f"inside it, e.g. -v \"<that repository>:/work\" "
+                f"-w \"/work/<this directory's path in it>\", or run "
+                f"spellbook outside Docker. {moved}"
+            )
+        elif gitdir.startswith("/"):
+            # Not the git directory alone: a submodule's names its working
+            # tree relative to itself (core.worktree), which must exist too.
+            remediation = (
+                f"mount the repository this directory belongs to (for a "
+                f"submodule, the superproject) at its own absolute path and set "
+                f"-w to this directory inside it, so that path exists, or run "
+                f"spellbook outside Docker. {moved}"
+            )
+        else:
+            remediation = (
+                "the path is inside this directory, so no mount is missing: "
+                "the git directory was moved or deleted. Restore it, or work "
+                "from a fresh clone"
+            )
+
+    return ValidationIssue(
+        rule_name=GITDIR_UNREACHABLE_RULE,
+        severity="error",
+        file_path=file_path,
+        message=message,
+        consequence=consequence,
+        remediation=remediation,
+    )
+
+
+def _make_writable_and_retry(func, path, exc) -> None:
+    """rmtree error handler: clear a read-only bit and repeat the failed removal.
+
+    Git writes its object files read-only. Linux and macOS unlink them anyway,
+    but Windows - a source install - refuses, so the file is made writable and
+    the call repeated. A removal that still fails propagates, and
+    remove_temporary_git_dir waits and starts again.
+
+    `exc` is the exception under onexc (3.12+) and an exc_info tuple under
+    onerror, which 3.11 - the image's Python - still requires.
+    """
+    error = exc[1] if isinstance(exc, tuple) else exc
+    if isinstance(error, FileNotFoundError):
+        # Gone already - whatever the removal was racing got there first.
+        return
+    # Only the removals are worth repeating. rmtree reports its os.open and
+    # os.scandir failures here too, and calling those again removes nothing.
+    if func not in (os.unlink, os.remove, os.rmdir):
+        raise error
+    try:
+        os.chmod(path, os.lstat(path).st_mode | stat.S_IWUSR)
+    except OSError:
+        raise error
+    func(path)
+
+
+def remove_temporary_git_dir(git_dir: Path) -> ValidationIssue | None:
+    """Remove the .git spellbook created for demisto-sdk, or name it if it stays.
+
+    This was one rmtree with every error swallowed. When it failed, the
+    repository stayed in the user's content directory with nothing said, and
+    from then on spellbook took it for the user's own: it set up no fresh one
+    and validated against the leftover commit. Retrying covers the transient
+    failure; the finding covers the rest, because a leftover only the user can
+    delete must at least be named.
+
+    Args:
+        git_dir: The .git directory spellbook initialised.
+
+    Returns:
+        None once it is gone, else a warning naming it.
+    """
+    handler = "onexc" if sys.version_info >= (3, 12) else "onerror"
+    error: OSError | None = None
+    for attempt in range(TEMPORARY_GIT_REMOVE_ATTEMPTS):
+        if attempt:
+            time.sleep(TEMPORARY_GIT_REMOVE_DELAY_SECONDS)
+        try:
+            shutil.rmtree(git_dir, **{handler: _make_writable_and_retry})
+        except OSError as e:
+            error = e
+        if not os.path.lexists(git_dir):
+            return None
+
+    return ValidationIssue(
+        rule_name=TEMPORARY_GIT_CLEANUP_RULE,
+        severity="warning",
+        file_path=str(git_dir),
+        message=(
+            "could not remove the temporary git repository spellbook created "
+            f"for demisto-sdk after {TEMPORARY_GIT_REMOVE_ATTEMPTS} attempts"
+            + (f": {error}" if error else "")
+        ),
+        consequence=(
+            "until it is deleted, every later validate or upload - including "
+            f"the rest of a validate-all - treats {git_dir.parent} as a git "
+            "repository instead of creating a fresh temporary one: a complete "
+            "leftover is reused, and one the removal emptied part-way fails "
+            "every run"
+        ),
+        remediation=(
+            f"delete {git_dir} by hand before the next run; it holds only "
+            "spellbook's temporary commit, so nothing of yours is lost"
+        ),
+    )
+
+
 class UnreadablePackMetadata(Exception):
     """A pack_metadata.json exists but cannot be parsed.
 
@@ -375,6 +792,22 @@ class UnreadablePackMetadata(Exception):
     The invariant this restores: never write a document that was not
     successfully read.
     """
+
+
+def sdk_environment(content_root: Path) -> dict[str, str]:
+    """Return the environment demisto-sdk runs in.
+
+    The content root, which it otherwise resolves wrongly, and the warning
+    filters in SDK_WARNING_FILTERS ahead of any the caller set.
+    """
+    env = os.environ.copy()
+    env["CONTENT_PATH"] = str(content_root)
+    env["DEMISTO_SDK_CONTENT_PATH"] = str(content_root)
+    inherited = env.get("PYTHONWARNINGS")
+    env["PYTHONWARNINGS"] = (
+        f"{SDK_WARNING_FILTERS},{inherited}" if inherited else SDK_WARNING_FILTERS
+    )
+    return env
 
 
 class PackBuilder:
@@ -684,7 +1117,7 @@ class PackBuilder:
         self.update_pack_metadata(pack_name, {"currentVersion": version})
         return version
 
-    def validate_pack(self, pack_name: str, quiet: bool = False) -> bool:
+    def validate_pack(self, pack_name: str, quiet: bool = False, verbose: bool = False) -> bool:
         """
         Validate a pack using demisto-sdk.
 
@@ -692,6 +1125,8 @@ class PackBuilder:
             pack_name: Name of the pack to validate.
             quiet: Send human-readable output to stderr instead of stdout, so
                 a caller emitting JSON on stdout produces a parseable document.
+            verbose: Show what is otherwise left out: the temporary repository
+                being set up, and demisto-sdk's pull-request summary on a pass.
 
         Returns:
             True if validation passed, False otherwise. Every failure is
@@ -702,6 +1137,30 @@ class PackBuilder:
         # pack's findings as this one's.
         self.last_stage_issues = []
         self.last_failed_stages = []
+        # The temporary repository, when one is made, is removed here and
+        # only here, around the whole run: the removal used to start at the
+        # demisto-sdk call, so a Ctrl-C during `git add` or `git commit` left
+        # the repository behind, and every later run took it for the user's
+        # own. A leftover is a warning, not a failure: the run itself was
+        # sound, but the next one would quietly reuse what it left behind.
+        temporary_git: list[Path] = []
+        try:
+            return self._validate_pack(pack_name, quiet, verbose, temporary_git)
+        finally:
+            for git_dir in temporary_git:
+                leftover = remove_temporary_git_dir(git_dir)
+                if leftover:
+                    self._emit(leftover, quiet)
+
+    def _validate_pack(
+        self, pack_name: str, quiet: bool, verbose: bool, temporary_git: list[Path]
+    ) -> bool:
+        """The body of validate_pack, which removes what this adds to temporary_git.
+
+        A temporary .git is added before `git init` runs, not after it
+        succeeds: an init stopped half-way, by a Ctrl-C or a failure, can
+        leave one too.
+        """
         validation_config = self.config.get("validation", {})
         if not validation_config.get("enabled", True):
             click.echo(f"Validation disabled, skipping {pack_name}", err=quiet)
@@ -726,9 +1185,11 @@ class PackBuilder:
         content_root = pack_path.parent.parent.resolve()
         
         git_dir = content_root / ".git"
-        git_initialised = False
         if not git_dir.exists():
-            click.echo("Setting up temporary git repository for validation...", err=quiet)
+            # Mechanics, not news: a failure to set it up is reported below.
+            if verbose:
+                click.echo("Setting up temporary git repository for validation...", err=quiet)
+            temporary_git.append(git_dir)
             try:
                 subprocess.run(
                     ["git", "init"],
@@ -736,7 +1197,6 @@ class PackBuilder:
                     capture_output=True,
                     check=True
                 )
-                git_initialised = True
                 subprocess.run(
                     ["git", "add", "-A"],
                     cwd=str(content_root),
@@ -749,6 +1209,14 @@ class PackBuilder:
                     cwd=str(content_root),
                     capture_output=True,
                     check=True
+                )
+                # Not checked: without it the SDK only prints its origin
+                # warning again, which is no reason to fail the pack.
+                subprocess.run(
+                    ["git", "remote", "add", "origin", TEMP_REPO_ORIGIN_URL],
+                    cwd=str(content_root),
+                    capture_output=True,
+                    check=False
                 )
             except subprocess.CalledProcessError as e:
                 # Continuing here produced a raw GitPython traceback from every
@@ -779,15 +1247,28 @@ class PackBuilder:
                 ), quiet)
                 for line in detail.splitlines()[1:5]:
                     click.echo(f"        {line}", err=quiet)
-                # This return is outside the try/finally that removes the
-                # temporary repository. Left behind, a .git with no commit
-                # makes every later run skip setup and crash the SDK - so
-                # fixing the cause would no longer fix the pack.
-                if git_initialised:
-                    shutil.rmtree(git_dir, ignore_errors=True)
+                # validate_pack removes the repository on the way out. Left
+                # behind, a .git with no commit makes every later run skip
+                # setup and crash the SDK - so fixing the cause would no
+                # longer fix the pack.
                 self.last_failed_stages.append(STAGE_SDK)
                 return False
         else:
+            # Before the HEAD check, which would retry for two seconds a state
+            # that cannot settle and then blame a missing commit.
+            gitdir_issue = gitdir_unreachable_issue(
+                content_root, pack_name,
+                consequence=(
+                    "git, and demisto-sdk after it, cannot read the repository, "
+                    "so the pack cannot be validated; the cause is the .git and "
+                    "where it points, not the pack"
+                ),
+            )
+            if gitdir_issue is not None:
+                self._emit(gitdir_issue, quiet)
+                self.last_failed_stages.append(STAGE_SDK)
+                return False
+
             # A repository demisto-sdk cannot read HEAD from crashes it with
             # "Reference at 'refs/heads/main' does not exist" and no finding.
             # The commonest cause is a `git init` with no commit yet - the
@@ -809,12 +1290,9 @@ class PackBuilder:
                     ),
                     remediation=(
                         "commit the content (git add -A && git commit -m "
-                        "\"Initial commit\"); if the content directory is a git "
-                        "worktree or submodule, its .git points outside the "
-                        "mount, so mount the main repository instead. If it is "
-                        "committed and `git log` works on the host, re-run: a "
-                        "commit made an instant before can be unreadable "
-                        "through a Docker Desktop mount"
+                        "\"Initial commit\"). If it is committed and `git log` "
+                        "works on the host, re-run: a commit made an instant "
+                        "before can be unreadable through a Docker Desktop mount"
                     ),
                 ), quiet)
                 self.last_failed_stages.append(STAGE_SDK)
@@ -834,9 +1312,7 @@ class PackBuilder:
         for check in skip_checks:
             cmd.extend(["--skip-pack-dependencies"])
 
-        env = os.environ.copy()
-        env["CONTENT_PATH"] = str(content_root)
-        env["DEMISTO_SDK_CONTENT_PATH"] = str(content_root)
+        env = sdk_environment(content_root)
 
         try:
             result = subprocess.run(
@@ -846,7 +1322,12 @@ class PackBuilder:
                 env=env,
                 cwd=str(content_root)
             )
-            click.echo(result.stdout, nl=False, err=quiet)
+            # What is shown, not what is parsed: findings and crashes are read
+            # from the whole output below.
+            shown = result.stdout or ""
+            if result.returncode == 0 and not verbose:
+                shown = drop_noise(shown, SDK_VALIDATE_PASS_PATTERNS)
+            click.echo(shown, nl=False, err=quiet)
             if result.stderr:
                 click.echo(result.stderr, nl=False, err=True)
 
@@ -882,7 +1363,7 @@ class PackBuilder:
                     click.echo(f"Validation failed for {pack_name} (unit tests)", err=quiet)
                     return False
                 click.echo(f"Validation passed for {pack_name}", err=quiet)
-                self._check_gitkeep_files(pack_name)
+                self._check_gitkeep_files(pack_name, quiet)
                 return True
             else:
                 click.echo(f"Validation failed for {pack_name}", err=quiet)
@@ -904,18 +1385,12 @@ class PackBuilder:
                     "rather than a pass - a missing gate is not a clean pack"
                 ),
                 remediation=(
-                    "install it with pip install 'demisto-sdk==1.39.13', or use "
+                    "install it with pip install 'demisto-sdk==1.39.15', or use "
                     "the Docker image, which bundles it"
                 ),
             ), quiet)
             self.last_failed_stages.append(STAGE_SDK)
             return False
-        finally:
-            if git_initialised:
-                try:
-                    shutil.rmtree(git_dir)
-                except Exception:
-                    pass
 
     @staticmethod
     def _unresolved_head(content_root: Path) -> str | None:
@@ -948,11 +1423,11 @@ class PackBuilder:
         """Print a stage finding in the tagged shape and keep it for --json."""
         self.last_stage_issues.append(issue)
         click.echo("", err=quiet)
-        for line in render_issue(issue, "ERROR"):
+        for line in render_issue(issue, "ERROR" if issue.severity == "error" else "WARN"):
             click.echo(line, err=quiet)
         click.echo("", err=quiet)
 
-    def _check_gitkeep_files(self, pack_name: str) -> None:
+    def _check_gitkeep_files(self, pack_name: str, quiet: bool = False) -> None:
         """
         Check for .gitkeep files in the pack and warn if found.
 
@@ -960,17 +1435,42 @@ class PackBuilder:
         directories in Git but must be removed before marketplace
         submission.
 
+        One finding for them all: the default template scaffolds sixteen, and
+        a line each buried everything after them.
+
         Args:
             pack_name: Name of the pack to check.
+            quiet: Print to stderr, as validate_pack does.
         """
         pack_path = self.get_pack_path(pack_name)
-        gitkeep_files = list(pack_path.rglob(".gitkeep"))
-        
-        if gitkeep_files:
-            click.echo()
-            for f in gitkeep_files:
-                relative = f.relative_to(pack_path)
-                click.echo(f"[WARN] {pack_name}: .gitkeep found at {relative} (remove empty folders before marketplace submission)")
+        folders = sorted(
+            str(f.parent.relative_to(pack_path)).replace(os.sep, "/")
+            for f in pack_path.rglob(".gitkeep")
+        )
+        if not folders:
+            return
+
+        count = len(folders)
+        issue = ValidationIssue(
+            rule_name="gitkeep_present",
+            severity="warning",
+            file_path=pack_name,
+            message=(
+                f".gitkeep found in {count} folder{'s' if count != 1 else ''}: "
+                f"{', '.join(folders)}"
+            ),
+            consequence=(
+                "a .gitkeep only holds an empty folder in git, and empty "
+                "folders are to be removed before marketplace submission"
+            ),
+            remediation=(
+                "delete each .gitkeep once its folder holds content, and the "
+                "folders that stay empty"
+            ),
+        )
+        click.echo("", err=quiet)
+        for line in render_issue(issue, "WARN"):
+            click.echo(line, err=quiet)
 
     def package_pack(
         self,
@@ -1039,7 +1539,8 @@ class PackBuilder:
     def build_pack(
         self,
         pack_name: str,
-        validate: bool = True
+        validate: bool = True,
+        verbose: bool = False
     ) -> Path | None:
         """
         Build a complete pack (validate and package).
@@ -1047,6 +1548,7 @@ class PackBuilder:
         Args:
             pack_name: Name of the pack to build.
             validate: Whether to run validation.
+            verbose: Show what validation otherwise leaves out.
 
         Returns:
             Path to created zip file, or None if build failed.
@@ -1060,7 +1562,7 @@ class PackBuilder:
         click.echo(f"Version: {version}")
 
         if validate:
-            if not self.validate_pack(pack_name):
+            if not self.validate_pack(pack_name, verbose=verbose):
                 click.echo(f"Build failed for {pack_name}: validation errors")
                 return None
 
@@ -1068,13 +1570,15 @@ class PackBuilder:
 
     def build_all_packs(
         self,
-        validate: bool = True
+        validate: bool = True,
+        verbose: bool = False
     ) -> dict[str, Path | None]:
         """
         Build all discovered packs.
 
         Args:
             validate: Whether to run validation.
+            verbose: Show what validation otherwise leaves out.
 
         Returns:
             Dictionary mapping pack names to their zip file paths.
@@ -1085,7 +1589,8 @@ class PackBuilder:
         for pack_name in packs:
             results[pack_name] = self.build_pack(
                 pack_name,
-                validate=validate
+                validate=validate,
+                verbose=verbose
             )
 
         return results

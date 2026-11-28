@@ -99,6 +99,12 @@ TRIGGER_PLAYBOOK_PLACEHOLDER = "PLAYBOOK_ID_HERE"
 # schema file is always the stem plus this suffix.
 SCHEMA_FILENAME_SUFFIX = "_schema.json"
 
+# The one key a dataset in `_schema.json` may hold besides its columns, from
+# demisto-sdk 1.39.15 (StrictModelingRuleSchema's root validator). The SDK
+# reads it as the dataset's description, never as a column, and requires a
+# non-empty string; MR106 skips it.
+SCHEMA_DATASET_DESCRIPTION_KEY = "dataset_description"
+
 # Read from the rule YAML rather than parsed with the rest of the file: this
 # check has to survive a YAML that fails to parse, because a pack whose rules
 # collide is exactly the pack someone is midway through editing.
@@ -412,6 +418,11 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
     - each column carries a `type` from MR106's closed set and a boolean
       `is_array`
 
+    A dataset may also carry a `dataset_description` beside its columns, as
+    demisto-sdk 1.39.15 allows. It is not a column: a non-empty string passes,
+    and anything else is reported, because the SDK's own schema model (ST110
+    in the store's CI, which a pack cannot ignore) rejects it.
+
     Module-level rather than a method so `upload` can run the same check as a
     pre-flight and refuse with a sentence instead of a traceback.
 
@@ -427,13 +438,15 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
 
     issues: list[ValidationIssue] = []
 
-    def fail(path: Path, message: str, remediation: str = "") -> ValidationIssue:
+    def fail(
+        path: Path, message: str, remediation: str = "", consequence: str = "",
+    ) -> ValidationIssue:
         return ValidationIssue(
             rule_name="modeling_schema_invalid",
             severity="error",
             file_path=str(path.relative_to(pack_path.parent)),
             message=message,
-            consequence=(
+            consequence=consequence or (
                 "a MODEL rule is validated against this schema statically on "
                 "the tenant, so the rule maps nothing and the upload fails "
                 "with an error naming no field"
@@ -551,6 +564,35 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
 
             for column, attributes in columns.items():
                 where = f"{dataset}.{column}"
+                if column == SCHEMA_DATASET_DESCRIPTION_KEY:
+                    # Not a column. Read as one, a valid description was
+                    # reported as a column missing 'type', and the advice to
+                    # re-import the rule would have deleted it.
+                    if isinstance(attributes, str) and attributes.strip():
+                        continue
+                    found = (
+                        f"an empty '{SCHEMA_DATASET_DESCRIPTION_KEY}'"
+                        if isinstance(attributes, str)
+                        else f"a '{SCHEMA_DATASET_DESCRIPTION_KEY}' of type "
+                             f"{type(attributes).__name__}"
+                    )
+                    issues.append(fail(
+                        schema_path,
+                        f"dataset '{dataset}' has {found}; demisto-sdk reads "
+                        f"that key as the dataset's description and accepts "
+                        f"only a non-empty string",
+                        remediation=(
+                            f"write a one-line description of the dataset as "
+                            f"the '{SCHEMA_DATASET_DESCRIPTION_KEY}' string, or "
+                            f"remove the key; a column cannot take that name"
+                        ),
+                        consequence=(
+                            "demisto-sdk's own schema model rejects the rule, "
+                            "and the store's CI applies it as ST110, which a "
+                            "pack cannot ignore"
+                        ),
+                    ))
+                    continue
                 if not isinstance(attributes, dict):
                     issues.append(fail(
                         schema_path,
@@ -704,6 +746,10 @@ class XSIAMValidator:
         issues.extend(check_modeling_rule_activation(pack_path))
 
         issues.extend(check_release_notes(pack_path))
+
+        issues.extend(check_llm_script_marketplaces(pack_path))
+
+        issues.extend(check_integration_readme_commands(pack_path))
 
         return issues
 
@@ -1743,6 +1789,50 @@ SDK_DOCKER_EXEMPT_PATH = "apimodule"
 # `.pack-ignore` suppression written for demisto-sdk keeps working.
 DOCKER_IMAGE_SDK_CODE = "DO104"
 
+# The one marketplace a prompt-backed script may resolve to. This is
+# demisto-sdk's AG101, which demisto/content's CI selects as an error no
+# `.pack-ignore` can silence. It cannot be selected here instead: it runs only
+# on files git reports as added, modified or renamed, and an item validated
+# with `-i` has no git status, so `-sv AG101` would run nothing and say
+# nothing. test_sdk_contract fails if either of those facts changes.
+LLM_SCRIPT_MARKETPLACES = frozenset({"platform"})
+
+# The marketplaces demisto-sdk gives a pack whose pack_metadata.json names none
+# (PACK_DEFAULT_MARKETPLACES), and so an item in it that names none either.
+# upload's marketplace pre-flight (upload_checks) reads the same constant.
+SDK_PACK_DEFAULT_MARKETPLACES = ("xsoar", "marketplacev2")
+
+# The marketplace an `upload --xsiam` targets. An item that resolves to it is
+# shipped there; one that does not is left out of that upload.
+XSIAM_MARKETPLACE = "marketplacev2"
+
+# demisto-sdk's RM110: every command an integration declares must be named in
+# its README. Spellbook selected it in its demisto-sdk run for a long time, and
+# it never once executed there - it runs only on files git reports as added or
+# modified, and `-i` gives an item no git status - so it is checked here.
+INTEGRATION_README_SDK_CODE = "RM110"
+
+# Commands RM110 never asks a README to name: the mirroring and incident
+# commands an integration implements for the platform rather than for a user
+# (MIRRORING_COMMANDS and INCIDENT_COMMANDS in the pinned SDK), and any command
+# whose name ends in get-indicators. test_sdk_contract keeps these equal to it.
+README_EXEMPT_COMMANDS = frozenset({
+    "get-mapping-fields",
+    "get-modified-remote-data",
+    "get-remote-data",
+    "update-remote-system",
+    "xsoar-get-incident",
+    "xsoar-search-incidents",
+})
+README_EXEMPT_COMMAND_SUFFIX = "get-indicators"
+
+# How integration_command_missing_from_readme is reported. demisto/content's CI
+# fails a pull request on RM110, but a tenant installs the integration whatever
+# its README says, and where the tenant accepts what the store refuses, the
+# tenant wins (owner ruling, 2026-11-24): a warning, so validate and
+# validate-all pass with it. One constant, so the answer changes in one place.
+INTEGRATION_README_SEVERITY = "warning"
+
 
 class _Yaml12BoolLoader(yaml.SafeLoader):
     """PyYAML with YAML 1.2 booleans: only true/false in their three casings.
@@ -1853,29 +1943,38 @@ def _suppressed_codes(pack_path: Path) -> tuple[set[str], dict[str, list[str]]]:
     `ignore=BA101, DO104` suppresses " DO104" rather than DO104 there; that is
     mirrored rather than corrected, or a suppression would work here that fails
     upstream. The [pack] section is stripped, as the SDK strips it.
+
+    Values are read raw. A default ConfigParser expands `%` in every value
+    items() returns, so a `reason=100% generated` beside an ignore line raised
+    InterpolationSyntaxError out of validate, build and upload alike; the SDK
+    reads only the ignore value itself, which never holds one. A file this
+    cannot read suppresses nothing, here as at parser.read.
     """
     pack_ignore = pack_path / ".pack-ignore"
     if not pack_ignore.is_file():
         return set(), {}
-    parser = configparser.ConfigParser(allow_no_value=True)
+    parser = configparser.ConfigParser(allow_no_value=True, interpolation=None)
     try:
         parser.read(pack_ignore, encoding="utf-8")
     except (configparser.Error, UnicodeDecodeError):
         return set(), {}
 
     pack_codes: set[str] = set()
-    if parser.has_section("pack"):
-        value = parser.get("pack", "ignore", fallback=None)
-        if value:
-            pack_codes = {code.strip() for code in value.split(",") if code.strip()}
-
     file_codes: dict[str, list[str]] = {}
-    for section in parser.sections():
-        if not section.startswith("file:"):
-            continue
-        items = list(parser.items(section))
-        if items and items[0][1]:
-            file_codes[section[len("file:"):]] = items[0][1].split(",")
+    try:
+        if parser.has_section("pack"):
+            value = parser.get("pack", "ignore", fallback=None)
+            if value:
+                pack_codes = {code.strip() for code in value.split(",") if code.strip()}
+
+        for section in parser.sections():
+            if not section.startswith("file:"):
+                continue
+            items = list(parser.items(section))
+            if items and items[0][1]:
+                file_codes[section[len("file:"):]] = items[0][1].split(",")
+    except configparser.Error:
+        return set(), {}
     return pack_codes, file_codes
 
 
@@ -2044,6 +2143,316 @@ def check_docker_images(pack_path: Path) -> list[ValidationIssue]:
                 consequence=consequence,
                 remediation=remediation,
             ))
+    return issues
+
+
+def _bracketed(values) -> str:
+    """Render marketplace names the way an author writes them in YAML flow style."""
+    return "[" + ", ".join(str(value) for value in values) + "]"
+
+
+def check_llm_script_marketplaces(pack_path: Path) -> list[ValidationIssue]:
+    """Check each prompt-backed script resolves to the platform marketplace only.
+
+    This is demisto-sdk's AG101, which spellbook's `validate -i` never runs
+    (see LLM_SCRIPT_MARKETPLACES). It judges the EFFECTIVE marketplaces, as
+    AG101 does: the script's own `marketplaces` when it lists any, otherwise
+    the pack's. A script with no list of its own therefore passes in a
+    platform-only pack and fails in one scaffolded with the default
+    [xsoar, marketplacev2, platform].
+
+    It keeps AG101's reach: the scripts the SDK parses (content_descriptors),
+    `isllm` read the way the SDK's model reads a boolean, so `isllm: yes` is a
+    prompt script here as it is there, and deprecated scripts and those whose
+    toversion is below 6.0.0 skipped. missing_docker_image reads the flag more
+    strictly, because it decides what to exempt; this decides what to check.
+
+    Unlike the DO104 stand-in it honours no `.pack-ignore` entry. AG101 is in
+    neither demisto-sdk's ignorable_errors nor demisto/content's, so neither
+    ever suppresses it, and a suppression that worked only here would hide
+    the very finding the store reports.
+
+    A warning, not an error: a `--platform` upload installs the script either
+    way, and where the tenant accepts what the store refuses, the tenant wins.
+
+    Args:
+        pack_path: Path to the pack directory.
+
+    Returns:
+        List of validation issues found.
+    """
+    scripts = content_descriptors(pack_path / "Scripts")
+    if not scripts:
+        return []
+
+    # What an item that names no marketplaces inherits. None when it cannot
+    # be known; pack_metadata_unreadable reports that.
+    pack_marketplaces = None
+    pack_declares = False
+    try:
+        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, ValueError):
+        metadata = None
+    if isinstance(metadata, dict):
+        declared = metadata.get("marketplaces")
+        if isinstance(declared, list) and declared:
+            pack_marketplaces, pack_declares = [str(value) for value in declared], True
+        elif not declared:
+            pack_marketplaces = list(SDK_PACK_DEFAULT_MARKETPLACES)
+
+    issues = []
+    for yml_path in scripts:
+        try:
+            text = yml_path.read_text(encoding="utf-8")
+            data = yaml.load(text, Loader=_Yaml12BoolLoader)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            # A descriptor that does not parse is reported by demisto-sdk.
+            continue
+        if not isinstance(data, dict) or not _sdk_bool(data.get("isllm")):
+            continue
+        if _sdk_bool(data.get("deprecated")):
+            continue
+        toversion = _version_tuple(data.get("toversion", ""))
+        if toversion is not None and toversion < SDK_MIN_TOVERSION:
+            continue
+
+        own = data.get("marketplaces")
+        if isinstance(own, str) and own:
+            own = [own]
+        file_name = yml_path.name
+        target = _bracketed(sorted(LLM_SCRIPT_MARKETPLACES))
+        if isinstance(own, list) and own:
+            effective = [str(value) for value in own]
+            if set(effective) == LLM_SCRIPT_MARKETPLACES:
+                continue
+            message = (
+                f"prompt script (isllm) lists marketplaces {_bracketed(effective)}; "
+                f"a prompt script must list exactly {target}"
+            )
+            remediation = (
+                f"set `marketplaces:` at the root of {file_name} to the single "
+                f"entry `- platform`"
+            )
+        else:
+            if pack_marketplaces is None:
+                continue
+            effective = pack_marketplaces
+            if set(effective) == LLM_SCRIPT_MARKETPLACES:
+                continue
+            if pack_declares:
+                source = f"inherits the pack's {_bracketed(pack_marketplaces)}"
+            else:
+                source = (
+                    f"pack_metadata.json declares none either, so it takes "
+                    f"demisto-sdk's default {_bracketed(pack_marketplaces)}"
+                )
+            message = (
+                f"prompt script (isllm) declares no marketplaces and {source}; "
+                f"a prompt script must be platform-only"
+            )
+            remediation = (
+                f"add `marketplaces:` with the single entry `- platform` at the "
+                f"root of {file_name}; leave the pack's marketplaces alone, its "
+                f"other items need them"
+            )
+
+        consequence = (
+            "demisto/content's CI rejects it as AG101, which cannot be "
+            "ignored; spellbook's demisto-sdk run never executes AG101 "
+            "because it is gated to git-added/modified files"
+        )
+        if XSIAM_MARKETPLACE in effective:
+            consequence += (
+                ". An --xsiam upload would also ship the prompt to the XSIAM "
+                "marketplace"
+            )
+        issues.append(ValidationIssue(
+            rule_name="llm_script_marketplaces",
+            severity="warning",
+            file_path=str(yml_path.relative_to(pack_path.parent)),
+            line_number=_root_key_line(text, "marketplaces"),
+            message=message,
+            consequence=consequence,
+            remediation=remediation,
+        ))
+    return issues
+
+
+def _readme_candidates(yml_path: Path, content_root: Path) -> list[Path]:
+    """Return where demisto-sdk looks for an integration's README, in order.
+
+    ReadmeRelatedFile in the pinned SDK: README.md in the descriptor's own
+    directory - for a unified integration that is the shared
+    Integrations/README.md - then the descriptor's path with ".yml" replaced by
+    "_README.md". The first that exists is the README; when none does, the
+    SDK settles on the last and reads it as empty.
+    """
+    relative = str(yml_path.relative_to(content_root))
+    return [
+        yml_path.parent / "README.md",
+        content_root / relative.replace(".yml", "_README.md"),
+    ]
+
+
+def _sdk_text(path: Path) -> str:
+    """Return a text file's content as demisto-sdk reads it, or "" when it cannot.
+
+    TextFile.load in the pinned SDK: UTF-8 first, without newline
+    translation. When that fails, the encoding bs4's UnicodeDammit detects,
+    which reads UTF-16 and UTF-32 - from a byte-order mark, or without one
+    from the text itself - where latin-1 would leave a NUL between every
+    letter and match no command name. Any failure to read or decode gives
+    the empty content TextFiles.file_content falls back to.
+    """
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return ""
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    # demisto-sdk's own dependency, so present wherever spellbook installs.
+    from bs4.dammit import UnicodeDammit
+
+    try:
+        return UnicodeDammit(raw).unicode_markup or ""
+    except Exception:
+        return ""
+
+
+def _file_section_codes(file_codes: dict[str, list[str]], path: Path,
+                        content_root: Path) -> list[str]:
+    """Return the codes a `[file:]` section suppresses for a file, as the SDK reads them.
+
+    By the file's name first, and by its path from the content root only when
+    no section names it by name (ContentItem.get_ignored_errors).
+    """
+    codes = file_codes.get(path.name)
+    if codes:
+        return codes
+    try:
+        return file_codes.get(str(path.relative_to(content_root)), [])
+    except ValueError:
+        return []
+
+
+def check_integration_readme_commands(pack_path: Path) -> list[ValidationIssue]:
+    """Check every integration command is named in the integration's README.
+
+    This is demisto-sdk's RM110, which spellbook's `validate -i` never runs
+    (see INTEGRATION_README_SDK_CODE). Its rule is copied exactly, including
+    its looseness: a command counts as documented when its name appears
+    anywhere in the README as a substring, so `acme-get` is satisfied by a
+    README that names only `acme-get-events`. Commands marked deprecated, any
+    `hidden` value Python reads as true (a marketplace list included), the
+    mirroring and incident commands, and names ending in get-indicators are
+    not asked for. An integration with no README at all has every other
+    command reported, as the SDK reports it.
+
+    Its reach is RM110's: the integrations the SDK parses
+    (content_descriptors), deprecated ones and those whose toversion is below
+    6.0.0 skipped. RM110 is in demisto/content's ignorable_errors, so a
+    `.pack-ignore` entry for it is honoured as that CI honours it - in the
+    [pack] section, or a [file:] section naming the README or the integration.
+
+    The README is decoded as the SDK decodes it (_sdk_text), so a UTF-16
+    README, as Windows PowerShell writes one, has its commands found.
+
+    An XSIAMValidator finding at INTEGRATION_README_SEVERITY, a warning:
+    validate and validate-all print it and pass, and build and upload report
+    it without blocking.
+
+    Args:
+        pack_path: Path to the pack directory.
+
+    Returns:
+        List of validation issues found.
+    """
+    integrations = content_descriptors(pack_path / "Integrations")
+    if not integrations:
+        return []
+    pack_codes, file_codes = _suppressed_codes(pack_path)
+    if INTEGRATION_README_SDK_CODE in pack_codes:
+        return []
+    content_root = pack_path.parent.parent
+
+    issues = []
+    for yml_path in integrations:
+        try:
+            data = yaml.load(yml_path.read_text(encoding="utf-8"), Loader=_Yaml12BoolLoader)
+        except (OSError, UnicodeDecodeError, yaml.YAMLError):
+            # A descriptor that does not parse is reported by demisto-sdk.
+            continue
+        if not isinstance(data, dict) or _sdk_bool(data.get("deprecated")):
+            continue
+        toversion = _version_tuple(data.get("toversion", ""))
+        if toversion is not None and toversion < SDK_MIN_TOVERSION:
+            continue
+
+        candidates = _readme_candidates(yml_path, content_root)
+        readme = next((path for path in candidates if path.exists()), None)
+        readme_path = readme or candidates[-1]
+        if (INTEGRATION_README_SDK_CODE in _file_section_codes(file_codes, readme_path, content_root)
+                or INTEGRATION_README_SDK_CODE in _file_section_codes(file_codes, yml_path, content_root)):
+            continue
+
+        content = _sdk_text(readme) if readme is not None else ""
+
+        script = data.get("script")
+        commands = script.get("commands") if isinstance(script, dict) else None
+        undocumented = []
+        for command in commands if isinstance(commands, list) else []:
+            if not isinstance(command, dict):
+                continue
+            name = command.get("name")
+            if (not isinstance(name, str)
+                    or name in content
+                    or name in README_EXEMPT_COMMANDS
+                    or _sdk_bool(command.get("deprecated"))
+                    or command.get("hidden")
+                    or name.endswith(README_EXEMPT_COMMAND_SUFFIX)):
+                continue
+            undocumented.append(name)
+        if not undocumented:
+            continue
+
+        consequence = (
+            "demisto/content's CI rejects it as RM110, though a tenant installs "
+            "the integration either way; spellbook's demisto-sdk run never "
+            "executes RM110 because it is gated to git-added/modified files"
+        )
+        listed = ", ".join(undocumented)
+        if readme is None:
+            file_path = str(yml_path.relative_to(pack_path.parent))
+            message = (
+                f"integration has no README, so none of its commands is "
+                f"documented: {listed}"
+            )
+            remediation = (
+                f"add README.md beside {yml_path.name} and give each command "
+                f"its own section, e.g. `### {undocumented[0]}` with its "
+                f"arguments and outputs"
+            )
+        else:
+            file_path = str(readme.relative_to(pack_path.parent))
+            message = (
+                f"README omits {len(undocumented)} "
+                f"command{'' if len(undocumented) == 1 else 's'} "
+                f"{yml_path.name} declares: {listed}"
+            )
+            remediation = (
+                f"document each in {readme.name}, e.g. a `### {undocumented[0]}` "
+                f"section with its arguments and outputs"
+            )
+        issues.append(ValidationIssue(
+            rule_name="integration_command_missing_from_readme",
+            severity=INTEGRATION_README_SEVERITY,
+            file_path=file_path,
+            message=message,
+            consequence=consequence,
+            remediation=remediation,
+        ))
     return issues
 
 

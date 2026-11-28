@@ -20,7 +20,7 @@ RUN uv export --frozen --no-dev --no-emit-project \
 # Stage 2: runtime image
 FROM python:3.11-alpine
 
-ARG SPELLBOOK_VERSION=1.25.9
+ARG SPELLBOOK_VERSION=1.25.11
 # The commit the image was built from. CI passes it (docker/metadata-action
 # already computes the SHA for the OCI label); a plain `docker build` leaves it
 # empty, and empty is meaningful - it is how `--version` tells an unstamped
@@ -37,8 +37,21 @@ LABEL org.opencontainers.image.description="GoCortex Spellbook - Cortex Platform
 LABEL org.opencontainers.image.licenses="AGPL-3.0-or-later"
 LABEL org.opencontainers.image.revision="${VCS_REF}"
 
-# Install system dependencies
-RUN apk add --no-cache \
+# Upgrade the base image's own OS packages, then install ours.
+#
+# python:3.11-alpine is republished only when Python or Alpine moves, so in
+# between its OS packages lag Alpine's security fixes: the 2026-11-05 base was
+# Alpine 3.24.4 with newer krb5-libs, libcrypto3/libssl3, libffi and zlib
+# already in the repository. `apk add` installs the current version of what it
+# adds but never touches what the base already holds, and pulling a fresh base
+# does not help while the base itself is stale. `apk upgrade` does.
+#
+# It upgrades within the base's Alpine branch only (3.24 here), so the Python
+# and the musl ABI the lock was resolved against stay put. A cached copy of this
+# layer is as stale as the day it was built: the release workflows rebuild it on
+# every tag, and a local build refreshes it with --pull --no-cache.
+RUN apk upgrade --no-cache \
+    && apk add --no-cache \
     git \
     curl \
     jq \

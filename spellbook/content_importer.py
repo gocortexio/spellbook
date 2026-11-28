@@ -5,7 +5,8 @@ Content Importer Module
 
 Handles importing content exported from the Cortex Platform back into
 content packs. Supports converting JSON exports to YAML format with
-appropriate field transformations.
+appropriate field transformations, and placing correlation rules authored
+as YAML through the same path.
 """
 
 import json
@@ -17,10 +18,100 @@ from typing import Any
 import yaml
 
 from . import HOUSE_FROM_VERSION
+from .xsiam_validator import _Yaml12BoolLoader
+
+# A fromversion the floor comparison can read: dotted numbers, as 8.4.0.
+_DOTTED_VERSION = re.compile(r"\d+(?:\.\d+)*")
+
+# Named in every refusal of an input's shape, so the fix is in the message.
+ACCEPTED_CORRELATION_INPUT = (
+    "summon correlation reads a JSON array of correlation rules (a tenant "
+    "export), one rule as a YAML mapping, or several as a YAML list or as "
+    "YAML documents separated by ---"
+)
+
+
+class _AuthoredRuleLoader(_Yaml12BoolLoader):
+    """The content loader, refusing a key given twice in one mapping.
+
+    PyYAML keeps the last of two equal keys without a word; demisto-sdk's
+    loader refuses the file. A rule with two xql_query keys would be summoned
+    with one of them silently gone, so the input is refused instead, while the
+    author is looking at it.
+    """
+
+    def construct_mapping(self, node, deep=False):
+        seen = set()
+        for key_node, _value_node in node.value:
+            if key_node.tag == "tag:yaml.org,2002:merge":
+                continue
+            key = self.construct_object(key_node, deep=True)
+            try:
+                if key in seen:
+                    raise yaml.constructor.ConstructorError(
+                        "while constructing a mapping", node.start_mark,
+                        f"found duplicate key {key!r}", key_node.start_mark,
+                    )
+                seen.add(key)
+            except TypeError:
+                # Unhashable: the base class refuses it with its own message.
+                continue
+        return super().construct_mapping(node, deep=deep)
+
+
+def _refuse_duplicate_json_keys(pairs: list) -> dict:
+    """object_pairs_hook: the JSON counterpart of _AuthoredRuleLoader."""
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"found duplicate key {key!r} in a JSON object")
+        result[key] = value
+    return result
+
+
+def _describe(value: Any) -> str:
+    """Name what a parsed value is, for a refusal."""
+    if value is None:
+        return "empty"
+    if isinstance(value, bool):
+        return f"the boolean {str(value).lower()}"
+    if isinstance(value, (int, float)):
+        return f"the number {value}"
+    if isinstance(value, str):
+        return "an empty string" if not value.strip() else "a string"
+    if isinstance(value, list):
+        return "a list"
+    if isinstance(value, dict):
+        return "a mapping"
+    return f"a {type(value).__name__}"
+
+
+def _yaml_problem(error: yaml.YAMLError) -> str:
+    """One line saying what the YAML parser refused, and where."""
+    problem = getattr(error, "problem", None)
+    mark = getattr(error, "problem_mark", None)
+    if problem and mark is not None:
+        return f"{problem} at line {mark.line + 1}, column {mark.column + 1}"
+    return " ".join(str(error).split())
+
+
+def _version_key(version: str, length: int) -> tuple[int, ...]:
+    """A dotted version as numbers, padded with zeros: 8.4 compares as 8.4.0."""
+    parts = [int(part) for part in version.split(".")]
+    return tuple(parts + [0] * (length - len(parts)))
 
 
 class CorrelationImporter:
-    """Import correlation rules from JSON exports to YAML files.
+    """Import correlation rules from JSON exports, or authored YAML, to YAML files.
+
+    A JSON array is a tenant export (import_from_json); anything else is
+    rules authored as YAML (import_from_yaml). Both go through one placement
+    (_place_rules): the same cleaning, checks and dump, and the same identity
+    lookup against the rules already in the pack, so that summoning a rule
+    the pack already holds - a revised authored rule, or a tenant export of
+    a rule installed from the pack - updates it rather than installing a
+    second copy. xql_query is kept byte for byte on both routes, line
+    endings aside (CRLF and CR become LF).
 
     Only fields that are meaningless outside the exporting tenant are
     removed. Everything else is preserved verbatim, including fields that
@@ -108,6 +199,75 @@ class CorrelationImporter:
         """
         self.packs_dir = packs_dir
 
+    # Only a leading BOM and whitespace come before the bracket of a JSON array.
+    JSON_ARRAY_LEAD = "\ufeff \t\r\n"
+
+    def import_rules(self, content: str, pack_name: str) -> tuple[str, list[dict]]:
+        """Import correlation rules from a JSON array export or authored YAML.
+
+        Input that opens with "[" is a JSON array, and goes to
+        import_from_json, its parse errors included, so a broken export is
+        still named as broken JSON rather than reread as YAML. A flow-style
+        YAML list that opens with "[" is therefore read as JSON; block style
+        is what authored rules use.
+        Anything else is authored YAML (a JSON object is YAML too): one rule
+        as a mapping, several as a list, or several documents.
+
+        Args:
+            content: The text read from stdin.
+            pack_name: Target pack name.
+
+        Returns:
+            ("json" or "yaml", the per-rule results).
+        """
+        if content.lstrip(self.JSON_ARRAY_LEAD).startswith("["):
+            return "json", self.import_from_json(content, pack_name)
+        return "yaml", self.import_from_yaml(content, pack_name)
+
+    @staticmethod
+    def _as_on_disk(path: Path) -> Path:
+        """Return `path` with its last part named as the directory holds it.
+
+        On a case-insensitive filesystem - a macOS or Windows folder mounted
+        into the container, as `docker run -v "$PWD":/content` does - the
+        pack typed as okta opens the folder Okta. validate compares a rule
+        file's prefix with the folder's own name, so a file named from the
+        name as typed (okta_Admin.yml) is still flagged. The entry of that
+        exact name is used when there is one, else the only entry matching
+        it case-insensitively; with neither, `path` is returned unchanged.
+        """
+        wanted = path.name
+        try:
+            names = [entry.name for entry in path.parent.iterdir()]
+        except OSError:
+            return path
+        if wanted in names:
+            return path
+        matches = [name for name in names if name.lower() == wanted.lower()]
+        if len(matches) == 1:
+            return path.parent / matches[0]
+        return path
+
+    def _correlation_dir(self, pack_name: str) -> Path:
+        """Return the pack's CorrelationRules directory, creating it if needed.
+
+        The pack folder is named as it is on disk (_as_on_disk), whatever
+        case `pack_name` was typed in, as a new file's prefix comes from it.
+        """
+        pack_path = self.packs_dir / pack_name
+        if not pack_path.exists():
+            raise ValueError(f"Pack not found: {pack_name}")
+        pack_path = self._as_on_disk(pack_path)
+
+        correlation_dir = pack_path / "CorrelationRules"
+        if correlation_dir.is_symlink():
+            raise ValueError(
+                "CorrelationRules directory is a symlink; refusing to write "
+                "through it to prevent path escape"
+            )
+        correlation_dir.mkdir(exist_ok=True)
+        return correlation_dir
+
     def import_from_json(self, json_content: str, pack_name: str) -> list[dict]:
         """Import correlation rules from JSON content.
 
@@ -122,14 +282,12 @@ class CorrelationImporter:
         Returns:
             List of results with file paths and status.
         """
-        sanitised = False
         try:
             rules = json.loads(json_content)
         except json.JSONDecodeError as e:
             if "control character" in str(e).lower() or "invalid control" in str(e).lower():
                 try:
                     rules = json.loads(json_content, strict=False)
-                    sanitised = True
                 except json.JSONDecodeError as e2:
                     raise ValueError(f"Invalid JSON: {e2}")
             else:
@@ -141,53 +299,521 @@ class CorrelationImporter:
         if not rules:
             raise ValueError("JSON array is empty")
 
-        pack_path = self.packs_dir / pack_name
-        if not pack_path.exists():
-            raise ValueError(f"Pack not found: {pack_name}")
+        # Refused before anything is written. An item that is not an object
+        # used to crash the import with an AttributeError from the handler
+        # meant to report it.
+        for position, item in enumerate(rules, 1):
+            if not isinstance(item, dict):
+                what = "null" if item is None else _describe(item)
+                raise ValueError(
+                    f"Item {position} of the JSON array is {what}, not a "
+                    f"correlation rule. {ACCEPTED_CORRELATION_INPUT}"
+                )
 
-        correlation_dir = pack_path / "CorrelationRules"
-        if correlation_dir.is_symlink():
+        # Looked for in every rule, not only after the lenient parse: strict
+        # JSON cannot carry a raw control character, but it can carry an
+        # escaped one ("\u0007"), which the YAML route already names.
+        return self._place_rules(
+            rules, pack_name, check_control=True, authored=False
+        )
+
+    def parse_authored(self, content: str) -> list[dict]:
+        """Read authored correlation rules: a mapping, a list, or documents.
+
+        JSON is tried first - a single rule exported as a JSON object, perhaps
+        indented with tabs, which YAML does not allow - and YAML after it,
+        read with YAML 1.2 booleans as demisto-sdk reads content, so a value
+        of yes, no, on or off stays the string it is. A key given twice in
+        one mapping is refused, as demisto-sdk refuses it.
+
+        Several documents separated by --- are several rules, so authored
+        files can be concatenated; an empty document is skipped. Each
+        document is one rule (a mapping) or a list of them.
+
+        Args:
+            content: The text read from stdin.
+
+        Returns:
+            The rules, in input order.
+
+        Raises:
+            ValueError: The input is not one of the accepted shapes, naming
+                what it is and what is accepted.
+        """
+        try:
+            documents = [json.loads(
+                content, strict=False, object_pairs_hook=_refuse_duplicate_json_keys
+            )]
+        except ValueError:
+            try:
+                documents = list(yaml.load_all(content, Loader=_AuthoredRuleLoader))
+            except yaml.YAMLError as e:
+                raise ValueError(
+                    f"The input is neither a JSON array nor YAML that can be read "
+                    f"({_yaml_problem(e)}). {ACCEPTED_CORRELATION_INPUT}"
+                )
+
+        documents = [document for document in documents if document is not None]
+        rules = []
+        for number, document in enumerate(documents, 1):
+            where = f"document {number}" if len(documents) > 1 else "the input"
+            if isinstance(document, dict):
+                rules.append(document)
+                continue
+            if isinstance(document, list) and document:
+                for position, item in enumerate(document, 1):
+                    if not isinstance(item, dict):
+                        raise ValueError(
+                            f"Item {position} of {where} is {_describe(item)}, "
+                            f"not a correlation rule. {ACCEPTED_CORRELATION_INPUT}"
+                        )
+                    rules.append(item)
+                continue
+            what = "an empty list" if isinstance(document, list) else _describe(document)
             raise ValueError(
-                "CorrelationRules directory is a symlink; refusing to write "
-                "through it to prevent path escape"
+                f"{where[0].upper()}{where[1:]} is {what}, not a correlation "
+                f"rule. {ACCEPTED_CORRELATION_INPUT}"
             )
-        correlation_dir.mkdir(exist_ok=True)
+
+        if not rules:
+            raise ValueError(
+                f"The input holds no correlation rule. {ACCEPTED_CORRELATION_INPUT}"
+            )
+        return rules
+
+    def import_from_yaml(self, yaml_content: str, pack_name: str) -> list[dict]:
+        """Import correlation rules authored as YAML.
+
+        Every rule is placed as an export's are (_place_rules); only the
+        parsing differs, and fields an export always carries but an author
+        should not (rule_id and the like) are named when they are left out.
+
+        Args:
+            yaml_content: One rule as a mapping, several as a list, or several
+                YAML documents.
+            pack_name: Target pack name.
+
+        Returns:
+            List of results with file paths and status.
+        """
+        rules = self.parse_authored(yaml_content)
+        return self._place_rules(rules, pack_name, check_control=True, authored=True)
+
+    def _place_rules(
+        self, rules: list[dict], pack_name: str, check_control: bool, authored: bool
+    ) -> list[dict]:
+        """Place rules in the pack, one result per rule, a refusal included.
+
+        Args:
+            rules: The rules, each a mapping.
+            pack_name: Target pack name.
+            check_control: Name the fields holding a control character.
+            authored: The rules were authored as YAML, not exported.
+
+        Returns:
+            List of results with file paths and status.
+        """
+        correlation_dir = self._correlation_dir(pack_name)
+        existing = self._existing_rules(correlation_dir)
+        # Every entry already there, not only the rules: a new file never
+        # replaces anything. Compared case-insensitively, because on macOS
+        # and Windows Foo.yml and foo.yml are one file.
+        taken = {entry.name.lower() for entry in correlation_dir.iterdir()}
+        # id -> (rule number in the input, the file it took the id from, or
+        # None when the rule carried it or was given a new one)
+        seen_ids: dict[str, tuple[int, str | None]] = {}
+        seen_names: dict[str, int] = {}
 
         results = []
-        # Filenames allocated so far in THIS batch. Two rule names that
-        # sanitise to the same stem must not resolve by one overwriting the
-        # other, which is what happened and what the summary did not say.
-        taken: set[str] = set()
         for i, rule in enumerate(rules, 1):
             try:
                 warnings = self._check_location_disclosure(rule)
-                if sanitised:
+                if check_control:
                     affected = self._check_control_characters(rule)
                     if affected:
                         warnings.append(f"control characters found in: {', '.join(affected)}")
-                result = self._process_rule(
-                    rule, correlation_dir, i, len(rules), taken
+                result = self._place_rule(
+                    rule, correlation_dir, i, len(rules),
+                    existing, taken, seen_ids, seen_names, authored,
                 )
-                expected = self._generate_filename(rule.get("name", ""))
-                if result["filename"] != expected:
-                    warnings.append(
-                        f"name collides with another rule in this import, so "
-                        f"it was written as {result['filename']} rather than "
-                        f"{expected} - both rules are kept, but check the names"
-                    )
-                result["warnings"] = warnings
+                result["warnings"] = warnings + result["warnings"]
                 results.append(result)
             except Exception as e:
+                name = rule.get("name")
                 results.append({
                     "index": i,
                     "total": len(rules),
-                    "name": rule.get("name", "unknown"),
+                    "name": name if isinstance(name, str) and name.strip() else "unknown",
                     "success": False,
                     "error": str(e),
                     "warnings": [],
+                    "info": [],
                 })
 
         return results
+
+    def _existing_rules(self, correlation_dir: Path) -> dict[str, dict]:
+        """Map each rule file in the directory to the name, id and fromversion it holds.
+
+        A file that cannot be read, or holds no mapping, is listed with
+        none of them, so it matches no rule but its file name is still not
+        reused.
+        """
+        existing = {}
+        for path in sorted(correlation_dir.glob("*.yml")):
+            name = rule_id = fromversion = None
+            try:
+                data = yaml.load(path.read_text(encoding="utf-8"), Loader=_Yaml12BoolLoader)
+            except (OSError, UnicodeDecodeError, yaml.YAMLError):
+                data = None
+            if isinstance(data, dict):
+                if isinstance(data.get("name"), str):
+                    name = data["name"]
+                if self._is_valid_rule_id(data.get("global_rule_id")):
+                    rule_id = data["global_rule_id"]
+                fromversion = data.get("fromversion")
+            existing[path.name] = {
+                "filename": path.name, "name": name, "id": rule_id,
+                "fromversion": fromversion,
+            }
+        return existing
+
+    @staticmethod
+    def _is_valid_rule_id(value: Any) -> bool:
+        """A content id is a non-empty string; demisto-sdk declares it str."""
+        return isinstance(value, str) and bool(value.strip())
+
+    def _place_rule(
+        self,
+        rule: dict,
+        output_dir: Path,
+        index: int,
+        total: int,
+        existing: dict[str, dict],
+        taken: set[str],
+        seen_ids: dict[str, tuple[int, str | None]],
+        seen_names: dict[str, int],
+        authored: bool,
+    ) -> dict:
+        """Write one rule, resolving its identity against the pack.
+
+        A tenant tells correlation rules apart by global_rule_id. Minting a
+        new one for a rule the pack already holds - as the JSON route did for
+        an export carrying none - makes the tenant install it twice. A rule
+        is summoned again every time it is revised or re-exported, so its
+        identity is resolved, never assumed:
+
+        - a rule's global_rule_id, when it carries one, is kept as written,
+          and it must be a non-empty string;
+        - it updates, in place, the file in the pack that holds that id, so a
+          rule that lives in MyPack_Short.yml stays there whatever its name
+          sanitises to;
+        - a rule without one updates the file holding a rule of the same
+          name, and takes that file's id rather than a new one;
+        - only a rule matching neither is new: it keeps its id or is given
+          one, under a file name made from its name and prefixed with the
+          pack's, as validate's xsiam_filename_pack_prefix check wants, and
+          never one that an entry of the directory already has.
+
+        Anything ambiguous is refused rather than guessed: an id another file
+        of the pack already shares, a name a file holds under a different id
+        (one rule under two ids installs twice), and a name or id that repeats
+        within the input.
+
+        xql_query and search_query are kept exactly as given, line endings
+        aside. PyYAML will not write a line with trailing spaces as a | block,
+        so a query that has one, or a tab, is written as a quoted string -
+        the same text, less readable, and named in a warning; one without is
+        written as a block.
+
+        Args:
+            authored: The rule was authored as YAML, so the fields left out
+                of it are named; an export always carries rule_id.
+
+        Returns:
+            Result dictionary with status, "updated", and "info" and
+            "warnings" lists.
+        """
+        name = rule.get("name")
+        if name is None or (isinstance(name, str) and not name.strip()):
+            raise ValueError("Rule missing 'name' field")
+        if not isinstance(name, str):
+            raise ValueError(f"'name' must be a string, not {_describe(name)}")
+
+        carried = rule.get("global_rule_id")
+        if carried is not None and not self._is_valid_rule_id(carried):
+            raise ValueError(
+                f"global_rule_id must be a non-empty string, not {_describe(carried)} - "
+                f"set it to the rule's id, or remove it to have one assigned"
+            )
+        if name in seen_names:
+            raise ValueError(
+                f"rule {seen_names[name]} of this input has the same name - "
+                f"one name must not stand for two rules"
+            )
+        if carried is not None and carried in seen_ids:
+            earlier, source = seen_ids[carried]
+            how = (
+                f"took the same global_rule_id {carried} from {source}, the rule "
+                f"of its name"
+                if source is not None
+                else f"carries the same global_rule_id {carried}"
+            )
+            raise ValueError(
+                f"rule {earlier} of this input {how} - two rules with one id "
+                f"replace each other on the tenant"
+            )
+
+        info: list[str] = []
+        warnings: list[str] = []
+        id_source = None
+        namesakes = [entry for entry in existing.values() if entry["name"] == name]
+        if carried is not None:
+            holders = [entry for entry in existing.values() if entry["id"] == carried]
+            if len(holders) > 1:
+                raise ValueError(
+                    f"global_rule_id {carried} is already held by "
+                    f"{', '.join(entry['filename'] for entry in holders)} - resolve "
+                    f"that duplicate before summoning"
+                )
+            if holders:
+                target = holders[0]
+                elsewhere = [entry for entry in namesakes if entry is not target]
+                if elsewhere:
+                    raise ValueError(
+                        f"{target['filename']} holds this rule's global_rule_id "
+                        f"but {elsewhere[0]['filename']} holds a rule of this name "
+                        f"- resolve which one this is before summoning"
+                    )
+            else:
+                differing = [entry for entry in namesakes if entry["id"] is not None]
+                if differing:
+                    raise ValueError(
+                        f"{differing[0]['filename']} already holds a rule of this "
+                        f"name with global_rule_id {differing[0]['id']}, and this "
+                        f"one carries {carried} - one rule under two ids installs "
+                        f"twice on the tenant. Set global_rule_id to "
+                        f"{differing[0]['id']} to update that rule, or rename this "
+                        f"one if it is a different rule"
+                    )
+                if len(namesakes) > 1:
+                    raise ValueError(
+                        f"{', '.join(entry['filename'] for entry in namesakes)} all "
+                        f"hold a rule of this name - resolve that before summoning"
+                    )
+                target = namesakes[0] if namesakes else None
+            rule_id = carried
+        else:
+            if len(namesakes) > 1:
+                raise ValueError(
+                    f"{', '.join(entry['filename'] for entry in namesakes)} all hold "
+                    f"a rule of this name - add global_rule_id to say which one "
+                    f"this updates"
+                )
+            target = namesakes[0] if namesakes else None
+            if target is not None and target["id"] is not None:
+                rule_id = target["id"]
+                id_source = target["filename"]
+                info.append(
+                    f"kept global_rule_id {rule_id} from {target['filename']}, the "
+                    f"rule of the same name, so the tenant updates that rule "
+                    f"rather than installing a second one"
+                )
+            else:
+                rule_id = self.FIELDS_TO_ADD["global_rule_id"]()
+                info.append(f"assigned global_rule_id {rule_id} (the rule carried none)")
+
+        if target is not None:
+            filename = target["filename"]
+            if target["name"] is not None and target["name"] != name:
+                info.append(
+                    f"renamed from '{target['name']}' - {filename} keeps its file name"
+                )
+        else:
+            plain = self._generate_filename(name, pack=output_dir.parent.name)
+            filename = plain
+            suffix = 2
+            while filename.lower() in taken:
+                filename = f"{plain[:-len('.yml')]}_{suffix}.yml"
+                suffix += 1
+            if filename != plain:
+                warnings.append(self._collision_warning(output_dir, existing, plain, filename))
+            taken.add(filename.lower())
+
+        file_path = output_dir / filename
+        try:
+            file_path.resolve().relative_to(output_dir.resolve())
+        except ValueError:
+            raise ValueError(
+                f"Generated file path '{file_path}' resolves outside the "
+                f"output directory '{output_dir}'; refusing to write"
+            )
+
+        prepared = dict(rule)
+        # Assigned in place, so a `global_rule_id:` left empty keeps its line.
+        prepared["global_rule_id"] = rule_id
+        # A tenant export carries no fromversion. Filling in the house floor
+        # when it updates a rule the pack holds at a higher one lowered that
+        # rule - and, with no serverMinVersion in pack_metadata.json, the
+        # pack's minimum version too - so the file's own value is kept.
+        kept_fromversion = (
+            rule.get("fromversion") is None
+            and target is not None
+            and target.get("fromversion") is not None
+        )
+        if kept_fromversion:
+            prepared["fromversion"] = target["fromversion"]
+        cleaned = self._clean_rule(prepared)
+
+        if kept_fromversion:
+            info.append(
+                f"kept fromversion {cleaned['fromversion']} from {filename} "
+                f"(the rule carried none)"
+            )
+        elif rule.get("fromversion") is None:
+            info.append(f"added fromversion {cleaned['fromversion']} (the rule carried none)")
+        else:
+            warnings.extend(self._check_fromversion(cleaned["fromversion"]))
+        warnings.extend(self._unblockable_text(cleaned))
+        dropped = [key for key in rule if key not in cleaned]
+        if authored and dropped:
+            warnings.append(
+                f"left out {', '.join(str(key) for key in dropped)}: summon never "
+                f"writes rule_id, simple_schedule, lookup_mapping or an empty "
+                f"value, nor user_defined_severity or user_defined_category "
+                f"unless severity or alert_category is 'User Defined'"
+            )
+
+        file_path.write_text(self._to_yaml(cleaned), encoding="utf-8")
+
+        existing[filename] = {
+            "filename": filename, "name": name, "id": rule_id,
+            "fromversion": cleaned.get("fromversion"), "written_by": index,
+        }
+        seen_names[name] = index
+        seen_ids[rule_id] = (index, id_source)
+
+        return {
+            "index": index,
+            "total": total,
+            "name": name,
+            "filename": filename,
+            "path": str(file_path),
+            "success": True,
+            # Only the rule's own file is ever rewritten: a new file never
+            # takes a name already in the directory.
+            "updated": target is not None,
+            "info": info,
+            "warnings": warnings,
+        }
+
+    @staticmethod
+    def _collision_warning(
+        output_dir: Path, existing: dict[str, dict], plain: str, filename: str
+    ) -> str:
+        """Say what holds the file name a new rule could not take.
+
+        The holder is named as the directory has it - okta_admin.yml, not
+        the Okta_Admin.yml the rule's name made - since the names compare
+        case-insensitively, and only a file holding a rule is called one.
+        """
+        holder = next(
+            (entry for entry in existing.values()
+             if entry["filename"].lower() == plain.lower()),
+            None,
+        )
+        if holder is not None and "written_by" in holder:
+            return (
+                f"name collides with another rule in this import, so it was "
+                f"written as {filename} rather than {plain} - both rules are "
+                f"kept, but check the names"
+            )
+        # A name was read from it, so it is a file holding a rule.
+        if holder is not None and holder["name"] is not None:
+            return (
+                f"{holder['filename']} already holds another rule, so this one "
+                f"was written as {filename} - both are kept, but check the names"
+            )
+        try:
+            entry = next(
+                (entry.name for entry in output_dir.iterdir()
+                 if entry.name.lower() == plain.lower()),
+                plain,
+            )
+        except OSError:
+            entry = plain
+        return (
+            f"an entry named {entry} is already in {output_dir.name}, so this "
+            f"rule was written as {filename} - that entry was not replaced, "
+            f"but check what it is"
+        )
+
+    def _check_fromversion(self, value: Any) -> list[str]:
+        """Warn when a rule's fromversion is below the house floor.
+
+        Every item spellbook generates declares HOUSE_FROM_VERSION. A rule
+        declaring less is kept as it is - it may be meant - but it offers the
+        rule to tenants older than that, and demisto-sdk takes a pack's
+        serverMinVersion from its lowest item fromversion when
+        pack_metadata.json declares none.
+        """
+        floor = HOUSE_FROM_VERSION
+        # An unquoted 8.10 is the number 8.1, in YAML and JSON alike: the
+        # author did write dotted numbers, and what is shown is not what they
+        # typed, so the fix named is the quotes.
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return [
+                f"fromversion is the number {value}, not a string, so it "
+                f"cannot be compared with the house floor and is written as "
+                f"that number - quote it, as in fromversion: '{floor}' "
+                f"(unquoted, 8.10 reads as the number 8.1)"
+            ]
+        if not isinstance(value, str) or not _DOTTED_VERSION.fullmatch(value):
+            return [
+                f"fromversion {value!r} is not a version such as {floor}, so "
+                f"it cannot be compared with the house floor - write it as "
+                f"dotted numbers"
+            ]
+        length = max(value.count("."), floor.count(".")) + 1
+        if _version_key(value, length) < _version_key(floor, length):
+            return [
+                f"fromversion {value} is below {floor}, the house floor every "
+                f"item spellbook generates declares: it is kept, but it offers "
+                f"this rule to tenants older than {floor} - raise it unless "
+                f"that is meant"
+            ]
+        return []
+
+    def _unblockable_text(self, rule: dict) -> list[str]:
+        """Name each multi-line field that cannot be written as a | block.
+
+        PyYAML writes a line break inside a string as a | block only when no
+        line ends in a space and no tab appears. Otherwise the whole value
+        goes on one double-quoted line with \\n escapes - the same text, and
+        demisto-sdk reads it, but a query of any length becomes unreviewable.
+        The text is kept as given; the author is told which line to fix.
+        """
+        warnings = []
+        for key, value in rule.items():
+            if not isinstance(value, str) or "\n" not in value:
+                continue
+            first_line = self._to_yaml({key: value}).split("\n", 1)[0]
+            if re.search(r"\|[0-9+-]*$", first_line):
+                continue
+            reason = "holds a character a block cannot"
+            for number, line in enumerate(value.split("\n"), 1):
+                if "\t" in line:
+                    reason = f"line {number} holds a tab"
+                    break
+                if line != line.rstrip(" "):
+                    reason = f"line {number} ends in a space"
+                    break
+            warnings.append(
+                f"{key} is written as one quoted line, not a | block, because "
+                f"{reason} - the text is kept as given; remove trailing spaces "
+                f"and tabs to keep it readable as a block"
+            )
+        return warnings
 
     def _check_control_characters(self, rule: dict) -> list[str]:
         """Check which fields contain control characters.
@@ -207,58 +833,6 @@ class CorrelationImporter:
                         break
         return affected
 
-    def _process_rule(
-        self,
-        rule: dict,
-        output_dir: Path,
-        index: int,
-        total: int,
-        taken: set[str] | None = None,
-    ) -> dict:
-        """Process a single correlation rule.
-
-        Args:
-            rule: Rule dictionary from JSON.
-            output_dir: Directory to write YAML file.
-            index: Rule index (1-based).
-            total: Total number of rules.
-
-        Returns:
-            Result dictionary with status.
-        """
-        name = rule.get("name")
-        if not name:
-            raise ValueError("Rule missing 'name' field")
-
-        cleaned_rule = self._clean_rule(rule)
-        filename = self._generate_filename(name, taken)
-        file_path = output_dir / filename
-
-        resolved_file = file_path.resolve()
-        resolved_output_dir = output_dir.resolve()
-        try:
-            resolved_file.relative_to(resolved_output_dir)
-        except ValueError:
-            raise ValueError(
-                f"Generated file path '{file_path}' resolves outside the "
-                f"output directory '{output_dir}'; refusing to write"
-            )
-
-        overwritten = file_path.exists()
-
-        yaml_content = self._to_yaml(cleaned_rule)
-        file_path.write_text(yaml_content, encoding="utf-8")
-
-        return {
-            "index": index,
-            "total": total,
-            "name": name,
-            "filename": filename,
-            "path": str(file_path),
-            "success": True,
-            "overwritten": overwritten,
-        }
-
     def _clean_rule(self, rule: dict) -> dict:
         """Remove platform fields and add required fields.
 
@@ -275,7 +849,7 @@ class CorrelationImporter:
                 continue
             if value is None and key not in self.FIELDS_TO_PRESERVE_NULL:
                 continue
-            cleaned[key] = self._normalise_line_endings(value, field_name=key)
+            cleaned[key] = self._normalise_line_endings(value)
 
         if cleaned.get("severity") != "User Defined":
             cleaned.pop("user_defined_severity", None)
@@ -293,82 +867,76 @@ class CorrelationImporter:
 
         return cleaned
 
-    XQL_FIELDS = {"xql_query", "search_query"}
+    def _normalise_line_endings(self, value: Any) -> Any:
+        """Normalise line endings in string values, and change nothing else.
 
-    def _normalise_line_endings(self, value: Any, field_name: str | None = None) -> Any:
-        """Normalise line endings in string values.
+        CRLF and a lone CR become LF in every string, in dicts and lists too.
 
-        Strips carriage returns from all strings. For XQL query fields,
-        also collapses consecutive blank lines and trims whitespace.
-        Recurses into dicts and lists to catch nested values.
+        An export's xql_query and search_query were also tidied here - blank
+        lines collapsed, trailing spaces and the ends stripped. That removed
+        the blank line inside the // PROVENANCE block of four estate rules,
+        and a query is the author's text wherever it comes from, so it is now
+        kept byte for byte on both routes.
 
         Args:
             value: Any value from a parsed rule.
-            field_name: Name of the field being processed.
 
         Returns:
             Value with normalised line endings.
         """
         if isinstance(value, str):
-            result = value.replace("\r\n", "\n").replace("\r", "\n")
-            if field_name in self.XQL_FIELDS:
-                result = re.sub(r"\n{2,}", "\n", result)
-                result = "\n".join(line.rstrip() for line in result.split("\n"))
-                result = result.strip()
-            return result
+            return value.replace("\r\n", "\n").replace("\r", "\n")
         if isinstance(value, dict):
-            return {k: self._normalise_line_endings(v, field_name=k) for k, v in value.items()}
+            return {k: self._normalise_line_endings(v) for k, v in value.items()}
         if isinstance(value, list):
-            return [self._normalise_line_endings(item, field_name=field_name) for item in value]
+            return [self._normalise_line_endings(item) for item in value]
         return value
 
-    def _generate_filename(self, name: str, taken: set[str] | None = None) -> str:
-        """Generate a unique, valid filename from the rule name.
+    def _generate_filename(self, name: str, pack: str | None = None) -> str:
+        """Generate a valid filename from the rule name.
 
-        Stripping everything outside [A-Za-z0-9_-] makes the mapping lossy, so
-        distinct rule names collided: "Portkey: Key Removed" and "Portkey Key
-        Removed" both reduced to Portkey_Key_Removed.yml, the second overwrote
-        the first, and the summary still reported both as imported. A batch of
-        50 exported rules could ship 48.
+        Stripping everything outside [A-Za-z0-9_] makes the mapping lossy:
+        "Portkey: Key Removed" and "Portkey Key Removed" both reduce to
+        Portkey_Key_Removed.yml. The caller allocates a free name from this
+        one, so neither replaces the other.
 
         A name with no ASCII alphanumerics at all - any wholly non-Latin name -
         reduced to the empty string and produced ".yml", a hidden dotfile that
         no later stage sees.
 
-        `taken` carries the filenames already allocated in this batch, so a
-        collision is disambiguated rather than resolved by overwriting. The
-        caller reports the disambiguation.
+        With `pack`, the name starts with "<pack>_", which validate's
+        xsiam_filename_pack_prefix check (and the official store) wants of a
+        correlation rule file, unless the rule's name already gives it that.
 
         Args:
             name: Rule name.
-            taken: Filenames already allocated in this import.
+            pack: The pack folder's name.
 
         Returns:
-            Valid filename with .yml extension, unique within `taken`.
+            Valid filename with .yml extension.
         """
         stem = name.replace(" - ", "___")
         stem = stem.replace(" ", "_")
-        stem = re.sub(r"[^a-zA-Z0-9_\-]", "", stem)
+        # A hyphen becomes an underscore too: the pack prefix and the spaces
+        # already put underscores in the name, and validate warns about a
+        # file name that mixes the two (filename_mixed_separators).
+        stem = stem.replace("-", "_")
+        stem = re.sub(r"[^a-zA-Z0-9_]", "", stem)
         # Never a dotfile, never empty.
-        stem = stem.lstrip("._-")
+        stem = stem.lstrip("._")
         if not stem:
             stem = self.FALLBACK_RULE_STEM
-
-        if taken is None:
-            return f"{stem}.yml"
-
-        candidate = f"{stem}.yml"
-        suffix = 2
-        while candidate in taken:
-            candidate = f"{stem}_{suffix}.yml"
-            suffix += 1
-        taken.add(candidate)
-        return candidate
+        if pack and not stem.startswith(f"{pack}_"):
+            stem = f"{pack}_{stem}"
+        return f"{stem}.yml"
 
     def _to_yaml(self, data: dict) -> str:
         """Convert dictionary to YAML string.
 
-        Uses custom representer for multiline strings.
+        A string holding a line break is written as a | block. Every other
+        string stays on its key's line however long it is: PyYAML folds at 80
+        columns by default, which rewrote every long description and alert
+        text an author had kept on one line.
 
         Args:
             data: Dictionary to convert.
@@ -395,4 +963,5 @@ class CorrelationImporter:
             default_flow_style=False,
             allow_unicode=True,
             sort_keys=False,
+            width=float("inf"),
         )
