@@ -17,6 +17,94 @@ import re
 from pathlib import Path
 
 
+# The headers that open each kind of rule. Here rather than in each importer
+# so that each can name the other kind when it is given the wrong one.
+MODEL_HEADER_PATTERN = re.compile(r"\[\s*MODEL\s*:", re.IGNORECASE)
+INGEST_HEADER_PATTERN = re.compile(r"\[\s*INGEST\s*:", re.IGNORECASE)
+
+# A comment runs from // to the end of its line; a string literal is
+# double-quoted with backslash escapes. Both are found in one left-to-right
+# pass, so whichever opens first wins: the // of "https://..." belongs to the
+# string, and a quote inside a comment to the comment. Removing comments first
+# read a URL's // as one, cut the line there and paired the string's closing
+# quote with the next quote in the rule, so the columns between were lost and a
+# word of a string was taken for a column.
+COMMENT_OR_STRING_PATTERN = re.compile(r'//[^\n]*|"(?:[^"\\]|\\.)*"')
+
+# XQL spells assignment and equality alike. A token scan that can tell them
+# apart: a stage boundary (| or ;), a bracket, or an identifier with the single
+# '=' after it when there is one (not ==, !=, <=, >= or =~).
+STAGE_TOKEN_PATTERN = re.compile(
+    r"([|;])|([()\[\]{}])|([A-Za-z_][A-Za-z0-9_.]*)(\s*=(?![=~]))?"
+)
+
+# Stages whose top-level `name = value` is a condition, not an assignment.
+# filter takes a condition and nothing else, so `filter event_category = "x"`
+# READS event_category.
+CONDITION_STAGES = {"filter"}
+
+
+def blank_comments_and_strings(text: str) -> str:
+    """Blank every comment and string literal, keeping length and line breaks.
+
+    Keeping the length keeps every position and line number, so a caller can
+    find something in the blanked text and read it from the original.
+    """
+    return COMMENT_OR_STRING_PATTERN.sub(
+        lambda match: re.sub(r"[^\n]", " ", match.group()), text
+    )
+
+
+def assigned_names(body: str) -> set[str]:
+    """Return the names a rule body assigns, as opposed to the ones it reads.
+
+    The body must have its comments, string literals and [...] headers
+    removed. Only a `name =` at bracket depth zero assigns, and only in a
+    stage that is not a condition: inside a call it is a comparison
+    (`if(fg_status = "success", ...)` reads fg_status), and so it is in a
+    filter stage. A stage starts at the start of the body and after a `|` or
+    `;` at depth zero, and its first word is the stage command.
+    """
+    assigned = set()
+    depth = 0
+    stage = None
+    at_stage_start = True
+    for match in STAGE_TOKEN_PATTERN.finditer(body):
+        boundary, bracket, name, equals = match.groups()
+        if boundary:
+            if depth == 0:
+                at_stage_start = True
+            continue
+        if bracket:
+            depth = max(0, depth + (1 if bracket in "([{" else -1))
+            continue
+        if at_stage_start and depth == 0:
+            stage = name.lower()
+            at_stage_start = False
+            if not equals:
+                continue
+        if equals and depth == 0 and stage not in CONDITION_STAGES:
+            assigned.add(name)
+    return assigned
+
+
+def symlink_refusal(where: str, kind: str = "folder") -> str:
+    """One wording for every refusal to write through a symlink.
+
+    It was worded three ways for one situation, depending on where the link
+    pointed; one gave container paths and never said "symlink", and none
+    said what to do.
+
+    Args:
+        where: The link, relative to the pack, as ModelingRules/AcmeWidgetModelingRule.
+        kind: What the link stands in for: folder or file.
+    """
+    return (
+        f"{where} is a symlink; summon does not write through one. Replace the "
+        f"link with the {kind} and run again."
+    )
+
+
 class RuleImporterBase:
     """Common file-writing and naming behaviour for rule importers."""
 
@@ -64,12 +152,9 @@ class RuleImporterBase:
     def _write(self, package_dir: Path, filename: str, content: str, pack_path: Path) -> dict:
         """Write one package file, guarding against symlink and path escape."""
         file_path = package_dir / filename
-        self._assert_within(file_path, pack_path)
         if file_path.is_symlink():
-            raise ValueError(
-                f"Pack file '{filename}' is a symlink; refusing to write "
-                "through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal(str(file_path.relative_to(pack_path)), "file"))
+        self._assert_within(file_path, pack_path)
         overwritten = file_path.exists()
         file_path.write_text(content, encoding="utf-8")
         return {
@@ -77,6 +162,34 @@ class RuleImporterBase:
             "path": str(file_path),
             "overwritten": overwritten,
         }
+
+    def _explicit_names(
+        self, name: str, base: str, id_suffix: str, name_suffix: str
+    ) -> tuple[str, str]:
+        """Return (stem, display name) for an explicit --name, keeping its casing.
+
+        Tokenising lowers every token, so an acronym given in --name was lost
+        (CiscoIOSXR became Cisco Iosxr). base is the name with any rule suffix
+        already removed. A name that leaves no base is refused rather than
+        replaced: falling back to the dataset or the pack wrote a rule under a
+        name nobody gave, and a name with no ASCII letter or digit made the
+        id the bare suffix, which every such name shares.
+        """
+        base = base.strip()
+        if not base:
+            raise ValueError(
+                f"--name {name!r} is only the '{name_suffix}' suffix, which is "
+                f"added anyway, so it leaves no base name; give one such as "
+                f"--name AcmeFirewall"
+            )
+        stem_base = re.sub(r"[^A-Za-z0-9]", "", base)
+        if not stem_base:
+            raise ValueError(
+                f"--name {name!r} holds no ASCII letter or digit, so the rule id "
+                f"would be the bare '{id_suffix}'; give a base name such as "
+                f"--name AcmeFirewall"
+            )
+        return stem_base + id_suffix, f"{base} {name_suffix}"
 
     def _tokenise(self, value: str) -> list[str]:
         """Split a name into lowercase word tokens.

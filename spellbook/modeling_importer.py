@@ -27,8 +27,15 @@ import yaml
 
 from . import HOUSE_FROM_VERSION
 
-from .rule_importer import RuleImporterBase
-from .xdm_fields import scan_unmappable_fields
+from .rule_importer import (
+    INGEST_HEADER_PATTERN,
+    MODEL_HEADER_PATTERN,
+    RuleImporterBase,
+    assigned_names,
+    blank_comments_and_strings,
+    symlink_refusal,
+)
+from .xdm_fields import UNMAPPABLE_FIELD_ALTERNATIVES, scan_unmappable_fields
 
 
 # Mirrors XifFile.get_dataset_from_xif in demisto-sdk
@@ -38,8 +45,6 @@ from .xdm_fields import scan_unmappable_fields
 # identically or the rule it writes fails validation. Note this matches every
 # "dataset =" in the file, not only the MODEL header.
 SDK_DATASET_PATTERN = re.compile(r'dataset[ ]?=[ ]?(["a-zA-Z_0-9]+)')
-
-MODEL_HEADER_PATTERN = re.compile(r"\[\s*MODEL\s*:", re.IGNORECASE)
 
 # demisto-sdk constants (commands/common/constants.py). Validator MR108
 # requires the rule id and name to carry these suffixes.
@@ -57,20 +62,25 @@ DEFAULT_FROM_VERSION = HOUSE_FROM_VERSION
 # where a neighbouring YAML may not parse yet.
 FROMVERSION_PATTERN = re.compile(r"^fromversion:\s*[\"']?([0-9][0-9.]*)", re.M)
 
+# The form --fromversion must take, as summon prompt requires. demisto-sdk
+# parses the value as a version, and one it cannot parse crashes validate
+# inside BA118 with a traceback naming no file.
+VERSION_PATTERN = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+
+# A [RULE: name] section holds stages that a [MODEL:] block runs with
+# `call name`. demisto-sdk (ModelingRule.RULE_REGEX, CALL_RULE_REGEX and
+# get_nested_rules) ends a MODEL block at a RULE header as at a MODEL one, and
+# puts each called RULE's text in place of its call, so a block reads what the
+# RULEs it calls read.
+RULE_HEADER_PATTERN = re.compile(r"\[\s*RULE\s*:\s*([^\]]*?)\s*\]", re.IGNORECASE)
+CALL_PATTERN = re.compile(r"(?<![\w.])call\s+(\w+)", re.IGNORECASE)
+
 RAW_LOG_COLUMN = "_raw_log"
 
-COMMENT_PATTERN = re.compile(r"//[^\n]*")
-STRING_LITERAL_PATTERN = re.compile(r'"(?:[^"\\]|\\.)*"')
 IDENTIFIER_PATTERN = re.compile(r"[A-Za-z_][A-Za-z0-9_.]*")
 # A left-hand side is an identifier followed by a single '=' that is not part
 # of a comparison operator (==, !=, <=, >=) or the '=' of a keyword argument.
 ASSIGNMENT_PATTERN = re.compile(r"([A-Za-z_][A-Za-z0-9_.]*)\s*=(?![=~])")
-
-# The same, interleaved with brackets so a scan can tell an assignment from a
-# comparison by depth: XQL uses '=' for both, and only a top-level one assigns.
-ASSIGNMENT_OR_BRACKET_PATTERN = re.compile(
-    r"([()\[\]{}])|([A-Za-z_][A-Za-z0-9_.]*)\s*=(?![=~])"
-)
 
 # A column whose name collides with an XQL operator is written in backticks,
 # which is the only way the rule can read it (`in`, `out`, `filter`).
@@ -182,10 +192,24 @@ class ModelingRuleImporter(RuleImporterBase):
             raise ValueError("No XIF content provided")
 
         if not MODEL_HEADER_PATTERN.search(xif):
+            if INGEST_HEADER_PATTERN.search(xif):
+                # The header is there; the rule is the other kind, so copying
+                # the header again would not help.
+                raise ValueError(
+                    "Input is a parsing rule (it has an [INGEST: ...] header), "
+                    "not a data model rule. Pipe it to spellbook summon parsing "
+                    f"{pack_name} instead."
+                )
             raise ValueError(
                 'Input does not look like a data model rule: no [MODEL: dataset="..."] '
                 "header found. Copy the rule text from the tenant rule editor, "
                 "including its header line."
+            )
+
+        if not VERSION_PATTERN.fullmatch(from_version or ""):
+            raise ValueError(
+                f"fromversion {from_version!r} must be a version of the form X.Y.Z, "
+                f"for example {DEFAULT_FROM_VERSION}"
             )
 
         datasets = self.extract_datasets(xif)
@@ -201,41 +225,45 @@ class ModelingRuleImporter(RuleImporterBase):
 
         rules_dir = pack_path / "ModelingRules"
         if rules_dir.is_symlink():
-            raise ValueError(
-                "ModelingRules directory is a symlink; refusing to write "
-                "through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal("ModelingRules"))
 
         resolved_stem, display_name = self._derive_names(pack_name, datasets, name)
         self._validate_stem(resolved_stem, MODELING_RULE_ID_SUFFIX, "MR108")
 
         package_dir = rules_dir / resolved_stem
-        self._assert_within(package_dir, pack_path)
+        # Named as a symlink before the escape check, which gave container
+        # paths and never said why.
         if package_dir.is_symlink():
-            raise ValueError(
-                f"Package directory '{resolved_stem}' is a symlink; refusing to "
-                "write through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal(f"ModelingRules/{resolved_stem}"))
+        self._assert_within(package_dir, pack_path)
 
         booleans: list[str] = []
         numeric_casts: dict[str, list[str]] = {}
         nothing_inferred = False
+        # Inferred under --minimal-schema too, so the warning below can name
+        # the columns the rule reads that the minimal schema leaves out.
+        read = self.infer_columns_by_dataset(xif, datasets)
+        reads_none = [dataset for dataset in datasets if not read[dataset]]
 
         if minimal_schema:
             columns = {dataset: [RAW_LOG_COLUMN] for dataset in datasets}
         else:
-            inferred = self.infer_columns(xif)
+            inferred = []
+            for dataset in datasets:
+                inferred.extend(c for c in read[dataset] if c not in inferred)
             if not inferred:
-                # A rule that only assigns literals reads no column at all. An
-                # empty dataset object parses, but it maps nothing, so fall back
-                # to the raw log column and say so rather than write a schema
-                # that cannot match a record.
-                inferred = [RAW_LOG_COLUMN]
                 nothing_inferred = True
             else:
                 booleans = self.infer_boolean_columns(xif, inferred)
                 numeric_casts = self.find_numeric_casts(xif, inferred)
-            columns = {dataset: list(inferred) for dataset in datasets}
+            # A block that only assigns literals reads no column at all. An
+            # empty dataset object parses, but it maps nothing, so fall back
+            # to the raw log column and say so rather than write a schema
+            # that cannot match a record.
+            columns = {
+                dataset: list(read[dataset]) or [RAW_LOG_COLUMN]
+                for dataset in datasets
+            }
 
         types = {
             dataset: {
@@ -287,7 +315,23 @@ class ModelingRuleImporter(RuleImporterBase):
                 f"the rule reads no dataset column, so the schema declares only "
                 f"'{RAW_LOG_COLUMN}' - confirm that is what the source populates"
             )
+        if minimal_schema:
+            for dataset in datasets:
+                omitted = [c for c in read[dataset] if c != RAW_LOG_COLUMN]
+                if omitted:
+                    warnings.append(
+                        f"{dataset}: --minimal-schema declares only "
+                        f"'{RAW_LOG_COLUMN}', but the rule reads "
+                        f"{', '.join(omitted)} - the install fails on a column "
+                        f"the schema omits"
+                    )
         if not minimal_schema and not nothing_inferred:
+            for dataset in reads_none:
+                warnings.append(
+                    f"{dataset}: its [MODEL:] block reads no dataset column, so "
+                    f"its schema declares only '{RAW_LOG_COLUMN}' - confirm that "
+                    f"is what the source populates"
+                )
             for dataset, cols in columns.items():
                 inferred_only = [c for c in cols if c != RAW_LOG_COLUMN]
                 if inferred_only:
@@ -326,18 +370,34 @@ class ModelingRuleImporter(RuleImporterBase):
         if len(datasets) > 1:
             warnings.append(
                 f"XIF declares {len(datasets)} datasets ({', '.join(datasets)}); "
-                "all are declared in the schema as MR107 requires"
+                "each dataset's schema lists the columns its own [MODEL:] block "
+                "reads"
             )
+            headed = {
+                dataset
+                for block_datasets, _ in self._model_blocks(xif)
+                for dataset in block_datasets
+            }
+            unheaded = [d for d in datasets if d not in headed]
+            if unheaded:
+                warnings.append(
+                    f"{', '.join(unheaded)}: named by a 'dataset =' outside any "
+                    "[MODEL:] header, which MR107 still wants in the schema, so "
+                    "it is given every column the rule reads - remove from it "
+                    "the columns its dataset does not have"
+                )
 
         # The rule is written regardless (import is for round-tripping), but
         # these fields fail validation and never compile on the tenant.
         for finding in scan_unmappable_fields(xif):
             if finding["assignment"]:
+                alternative = UNMAPPABLE_FIELD_ALTERNATIVES.get(finding["field"])
                 warnings.append(
                     f"line {finding['line']}: '{finding['field']}' is not part "
                     f"of the data model a modelling rule maps to and cannot be a "
                     f"mapping target - validation will fail until the "
                     f"assignment is removed"
+                    + (f"; {alternative}" if alternative else "")
                 )
             else:
                 warnings.append(
@@ -426,6 +486,116 @@ class ModelingRuleImporter(RuleImporterBase):
             columns.insert(0, RAW_LOG_COLUMN)
         return columns
 
+    def infer_columns_by_dataset(
+        self, xif: str, datasets: list[str]
+    ) -> dict[str, list[str]]:
+        """Infer the columns each dataset's [MODEL:] block reads.
+
+        A XIF modelling several datasets has a block per dataset, and each
+        dataset holds only the columns its own block reads. Inferring over the
+        whole rule gave every dataset every column, so each schema declared
+        columns its dataset does not have. A dataset declared by more than one
+        block gets the columns of all of them. One no header declares - named
+        by a "dataset =" elsewhere, which MR107 still wants in the schema -
+        gets every column the rule reads, as before.
+
+        A block reads what the [RULE:] sections it calls read: their text is
+        put in place of each `call`, as demisto-sdk does, before the block is
+        read. Reading the block alone lost every column a called section
+        reads, and took the section's name for a column.
+        """
+        rules = self._rule_sections(xif)
+        owned: dict[str, list[str]] = {}
+        for block_datasets, block in self._model_blocks(xif):
+            block_columns = self.infer_columns(self._inline_calls(block, rules))
+            for dataset in block_datasets:
+                columns = owned.setdefault(dataset, [])
+                columns.extend(c for c in block_columns if c not in columns)
+        everything = None
+        result = {}
+        for dataset in datasets:
+            if dataset in owned:
+                columns = owned[dataset]
+            else:
+                if everything is None:
+                    everything = self.infer_columns(self._inline_calls(xif, rules))
+                columns = list(everything)
+            if RAW_LOG_COLUMN in columns:
+                columns.remove(RAW_LOG_COLUMN)
+                columns.insert(0, RAW_LOG_COLUMN)
+            result[dataset] = columns
+        return result
+
+    def _model_blocks(self, xif: str) -> list[tuple[list[str], str]]:
+        """Split the XIF at each [MODEL:] header.
+
+        Returns (the datasets the header declares, the block's text from its
+        header to the next [MODEL:] or [RULE:] header) for each header.
+        """
+        return [
+            (extract_datasets(header), text)
+            for kind, header, text in self._sections(xif)
+            if kind == "MODEL"
+        ]
+
+    def _rule_sections(self, xif: str) -> dict[str, str]:
+        """Return the text after each [RULE: name] header, by name.
+
+        A later section of the same name replaces an earlier one, as in
+        demisto-sdk's rules_dict.
+        """
+        sections = {}
+        for kind, header, text in self._sections(xif):
+            if kind == "RULE":
+                sections[RULE_HEADER_PATTERN.match(header).group(1)] = text[len(header):]
+        return sections
+
+    def _sections(self, xif: str) -> list[tuple[str, str, str]]:
+        """Split the XIF at each [MODEL:] and [RULE:] header.
+
+        Returns (MODEL or RULE, the header, the text from the header to the
+        next header of either kind) for each header: demisto-sdk ends a
+        section at either. Headers are found with comments and string
+        literals blanked, so one quoted or commented out does not split a
+        section.
+        """
+        blanked = blank_comments_and_strings(xif)
+        starts = sorted(
+            [(match.start(), "MODEL") for match in MODEL_HEADER_PATTERN.finditer(blanked)]
+            + [(match.start(), "RULE") for match in RULE_HEADER_PATTERN.finditer(blanked)]
+        )
+        sections = []
+        for index, (start, kind) in enumerate(starts):
+            end = starts[index + 1][0] if index + 1 < len(starts) else len(xif)
+            close = blanked.find("]", start, end)
+            header = xif[start:close + 1] if close != -1 else xif[start:end]
+            sections.append((kind, header, xif[start:end]))
+        return sections
+
+    def _inline_calls(
+        self, text: str, rules: dict[str, str], calling: frozenset = frozenset()
+    ) -> str:
+        """Put the text of each called [RULE:] section in place of its `call`.
+
+        Recursively, as demisto-sdk's get_nested_rules does, so what a called
+        section reads counts as read by the caller and what it assigns as
+        assigned. A call to a section the XIF does not hold, or to one
+        already being put in, is dropped (the SDK puts nothing there), so its
+        target is never taken for a column.
+        """
+        pieces = []
+        last = 0
+        for match in CALL_PATTERN.finditer(blank_comments_and_strings(text)):
+            name = match.group(1)
+            pieces.append(text[last:match.start()])
+            if name in rules and name not in calling:
+                pieces.append(self._inline_calls(rules[name], rules, calling | {name}))
+            else:
+                pieces.append(" ")
+            last = match.end()
+        pieces.append(text[last:])
+        return "".join(pieces)
+
     def infer_boolean_columns(self, xif: str, columns: list[str]) -> list[str]:
         """Return the columns the rule proves are boolean.
 
@@ -491,25 +661,22 @@ class ModelingRuleImporter(RuleImporterBase):
         schema omits fails the install. Only a `name =` at bracket depth zero
         is an assignment. This shape is what per-record classification looks
         like, so it is the common case rather than an edge one.
+
+        Nor is a top-level `name =` in a filter stage, which takes a
+        condition: `filter event_category = "authentication"` reads
+        event_category. See rule_importer.assigned_names.
         """
-        assigned = set()
-        depth = 0
-        for match in ASSIGNMENT_OR_BRACKET_PATTERN.finditer(body):
-            bracket, name = match.group(1), match.group(2)
-            if bracket:
-                depth = max(0, depth + (1 if bracket in "([{" else -1))
-            elif depth == 0:
-                assigned.add(name)
-        return assigned
+        return assigned_names(body)
 
     def _strip_noise(self, xif: str) -> str:
         """Remove comments, string literals, and MODEL headers from the body.
 
-        String literals are removed rather than blanked so that quoted values
-        are never mistaken for column names.
+        String literals are blanked rather than kept so that quoted values
+        are never mistaken for column names, and they are found in the same
+        pass as comments, so a // inside a string (any URL) is not taken for
+        a comment.
         """
-        body = COMMENT_PATTERN.sub(" ", xif)
-        body = STRING_LITERAL_PATTERN.sub(" ", body)
+        body = blank_comments_and_strings(xif)
         body = re.sub(r"\[[^\]]*\]", " ", body)
         return body
 
@@ -533,13 +700,16 @@ class ModelingRuleImporter(RuleImporterBase):
         every token, so an acronym is unrecoverable: ``HuaweiNE`` came back as
         ``Huawei Ne`` and ``CiscoIOSXR`` as ``Cisco Iosxr``, which then had to
         be hand-edited. A dataset is lowercase to begin with, so it is still
-        title-cased.
+        title-cased. An explicit name that leaves no base is refused, as in
+        the parsing importer.
         """
         if name:
-            explicit = self._strip_rule_suffix(name).strip()
-            if explicit:
-                stem = re.sub(r"[^A-Za-z0-9]", "", explicit) + MODELING_RULE_ID_SUFFIX
-                return stem, f"{explicit} {MODELING_RULE_NAME_SUFFIX}"
+            return self._explicit_names(
+                name,
+                self._strip_rule_suffix(name),
+                MODELING_RULE_ID_SUFFIX,
+                MODELING_RULE_NAME_SUFFIX,
+            )
 
         tokens = self._tokenise(self._strip_raw(datasets[0]))
 

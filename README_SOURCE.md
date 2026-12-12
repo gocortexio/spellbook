@@ -30,7 +30,8 @@ cd gocortex-spellbook
 Using pip:
 
 ```bash
-pip install "demisto-sdk==1.39.15" "gitpython>=3.1.50" "pyyaml>=6.0.3" "ruff==0.8.0"
+pip install "demisto-sdk==1.39.15" "gitpython>=3.1.50" "pyyaml>=6.0.3" "ruff==0.8.0" \
+  "pytest-mock>=3.14" "requests-mock>=1.12"
 ```
 
 Or using uv:
@@ -118,7 +119,7 @@ Your instance includes a SamplePack with example content. List the available pac
 python spellbook.py list-packs -c my-content/spellbook.yaml
 ```
 
-The SamplePack contains starter templates for common content types including integrations, scripts, playbooks, and Cortex Platform content like modelling rules and parsing rules.
+SamplePack holds example parsing, modelling and correlation rules, a dashboard, a report and its first release note; its other folders hold only a .gitkeep.
 
 ---
 
@@ -157,10 +158,23 @@ This writes the three-file modelling rule package (`.yml`, `.xif`,
 `_schema.json`) with matching filenames into `Packs/MyNewPack/ModelingRules/`.
 The package is named after the dataset by default; use `--name "Base Name"` to
 override it, or `--minimal-schema` to write only `_raw_log` instead of inferring
-columns from the rule body. `_raw_log` is declared only when the rule reads it,
+columns from the rule body (a `[WARN]` names the columns the rule reads that it
+leaves out). `--fromversion X.Y.Z` sets the version the rule declares (default
+8.4.0). Sibling modelling rules in one pack must not share it; summon warns when
+one does. `_raw_log` is declared only when the rule reads it,
 so a collector-ingested source that leaves it null does not get a column it never
-populates. Review the inferred column types before uploading: most are written as
-`string`, and the `[WARN]` output names the ones most likely to need correcting.
+populates, and each dataset's columns are inferred from its own `[MODEL:]`
+block and the `[RULE:]` sections that block calls. Review the inferred column
+types before uploading: most are written as `string`, and the `[WARN]` output
+names the ones most likely to need correcting.
+
+To model several datasets, add several `[MODEL: dataset=...]` blocks to one
+`.xif` rather than summoning each dataset into its own directory. Two modelling
+rule directories in a pack declaring the same `fromversion` cannot both
+activate on the tenant: one wins and the rest install and model nothing.
+`validate` reports it as an error (`modeling_rules_collide`) and `upload`
+refuses it; `--fromversion` sets a distinct version where the version-variant
+layout is genuinely wanted.
 
 Parsing rules work the same way. Copy the rule text including its
 `[INGEST: ...]` header and pipe it in:
@@ -199,9 +213,10 @@ never installs a second copy on the tenant. That prints
 neither becomes a new file, named `<Pack>_<rule name>.yml` as `validate`'s
 pack-prefix check wants (spaces and hyphens become underscores) and given a
 new `global_rule_id` if it has none; an ambiguous name or id is refused with an
-`[ERROR]`. A `fromversion` below the house floor (8.4.0) is kept with a
-`[WARN]`; a rule without one keeps the updated file's. A multi-line field with
-a trailing space or a tab is written as one quoted line, with a `[WARN]`.
+`[ERROR]`. A `fromversion` below 8.4.0, the version spellbook gives the items it
+generates, is kept with a `[WARN]`; a rule without one keeps the updated file's.
+A multi-line field with a trailing space or a tab is written as one quoted line,
+with a `[WARN]`.
 
 Pasting at a terminal instead of piping has a limit a pipe does not: the
 terminal passes only so many bytes of one pasted line and drops the rest
@@ -260,8 +275,9 @@ prompt, and the rest of the pack is unaffected.
 Re-running over a prompt script overwrites the file, with a `[WARN]`. A name that
 would replace anything else is refused before anything is written: a code
 script (a YAML without `isllm: true`, or a folder holding `.py`, `.js` or `.ps1`
-files), or a script folder whose name differs from `--name` only in case, which
-on macOS and Windows is the same folder.
+files), a name another script in `Scripts/` already has as its id (a flat
+`script-<name>.yml` included), or a script folder whose name differs from
+`--name` only in case, which on macOS and Windows is the same folder.
 
 ---
 
@@ -279,23 +295,29 @@ To validate all packs at once:
 python spellbook.py validate-all -c my-content/spellbook.yaml
 ```
 
+A missing ruff or pytest fails that stage (`python_lint_not_run`, `unit_tests_not_run`), as a missing demisto-sdk does, rather than skipping it: a missing gate is not a clean pack. When a pack's tests cannot be collected, the finding says whether the fix is the pack's - code that does not compile, a misspelt import - or a module spellbook's test sandbox lacks.
+
 `validate` also warns about an integration whose README (the `README.md` beside it) does not name every command it declares, which the store rejects (RM110); a tenant installs it either way, so the warning does not fail `validate`. An event collector's `-get-events` command is the one most often missing; give each command its own section, such as `### acme-get-events`. A README saved as UTF-16, as Windows PowerShell 5.1's `>` and `Out-File` write it, is read the way demisto-sdk reads it, so the commands it names are found.
 
 If the content directory's `.git` is a file - a git worktree or a submodule - whose git directory cannot be found, or a file git cannot read or follow, `validate`, `build`, `upload` and `--tag` stop with `sdk_gitdir_unreachable` and say which case it is. Committing does not help: restore the `.git` file (`git worktree repair`, run with no path in the main repository, rewrites a worktree's), fix its permissions, or re-clone.
 
 From 1.25.11 `validate` also fails a README beside a prompt-backed (`isllm: true`) or `isInternal` script, a shared `Scripts/README.md` beside flat scripts included (RM103), and an integration that declares two commands with the same name (IN172), which the server refuses to install; neither can be ignored in `.pack-ignore`. It warns when a prompt-backed script is not platform-only (AG101): give the script its own `marketplaces:` list with the single entry `platform`.
 
-`validate` shows demisto-sdk's findings and its verdict. When demisto-sdk passed, the closing summary it writes for a demisto/content pull request - an AG100 note and a "can be force merged" banner - is left out; when it failed, that summary names the failing codes and is shown whole. A pack's `.gitkeep` files are one `[WARN]` finding that lists their folders (`rule: gitkeep_present`). To see the summary, and the temporary Git repository Spellbook sets up when the content directory is not a repository, add `--verbose` (or `-v`), or set `SPELLBOOK_VERBOSE=1`. `validate-all`, `build` and `build --all` take the same flag.
+`validate` shows demisto-sdk's findings and its verdict. When demisto-sdk passed, the closing summary it writes for a demisto/content pull request - an AG100 note and a "can be force merged" banner - is left out; when it failed, that summary names the failing codes and is shown whole. When it names none, as for a `BA102` (a file demisto-sdk cannot parse), the closing line does: `demisto-sdk failed for MyPack on: BA102`. A pack's `.gitkeep` files are one `[WARN]` finding that lists their folders (`rule: gitkeep_present`). To see the summary, and the temporary Git repository Spellbook sets up when the content directory is not a repository, add `--verbose` (or `-v`), or set `SPELLBOOK_VERBOSE=1`. `validate-all`, `build` and `build --all` take the same flag.
 
-When the content directory is not a Git repository, `validate`, `validate-all`, `build` and `upload` create a temporary one for demisto-sdk and remove it however the run ends: passed, failed, refused or stopped with Ctrl-C. The removal is tried five times, half a second apart, and a read-only object file Git wrote, which Windows will not delete, is made writable and removed. A repository that is still there after that is named in a `[WARN]` (`rule: sdk_git_cleanup_failed`); the run's own result stands. Delete that `.git` by hand before the next run: it holds only Spellbook's temporary commit, and until it is gone every run takes the directory for your repository and reuses it.
+When the content directory is not a Git repository, `validate`, `validate-all`, `build` and `upload` create a temporary one for demisto-sdk and remove it however the run ends: passed, failed, refused, or stopped with Ctrl-C or `docker stop` (which a CI job's cancellation also sends). Stopped while validating, `validate`, `validate-all` and `build` say `[INFO] Cancelled` and exit 130. The removal is tried five times, half a second apart, and a read-only object file Git wrote, which Windows will not delete, is made writable and removed. A repository that is still there after that is named in a `[WARN]` (`rule: sdk_git_cleanup_failed`); the run's own result stands. Delete that `.git` by hand before the next run: it holds only Spellbook's temporary commit, and until it is gone every run takes the directory for your repository and reuses it.
+
+`build` runs Spellbook's own checks under each pack's banner but, unlike `validate`, does not stop on them: a pack they found errors in is still built and ends on `[WARN] <pack>: built despite 2 findings that fail validate - run: spellbook validate <pack>`, and `upload` ends the same way after `[OK] Upload completed`. A pack whose `pack_metadata.json` cannot be read fails on its own and `build --all` carries on with the rest. With `packaging.create_zip: false` in `spellbook.yaml`, `build` validates and says that no zip was created. Symlinks in a pack are left out of its zip and named in one `[WARN]` (`rule: symlink_left_out`).
 
 ---
 
 ## Pack Attribution
 
 Every pack must carry `CONTRIBUTORS.json` at its root; `validate` fails
-without it. `create` writes one seeded with the pack author, so a new pack
-passes from the start.
+without it. `create` always writes one, seeded with a fixed maintainer entry;
+replace it with your own before publishing. A new pack still fails `validate` until its `categories` is set:
+`create` says so, and `defaults.categories` in `spellbook.yaml` sets it for
+every new pack.
 
 The format is demisto-sdk's: a flat JSON array of names.
 
@@ -311,8 +333,9 @@ For packs created before this became a requirement:
 echo '["Your Name"]' > my-content/Packs/MyPack/CONTRIBUTORS.json
 ```
 
-If `create` reports `[WARN] no author configured`, it wrote no file. Pass
-`--author "Your Name"`, or set `defaults.author` in `spellbook.yaml`.
+If `create` reports `[WARN] MyPack: no author configured`, the pack's
+`pack_metadata.json` author is empty. Pass `--author "Your Name"`, or set
+`defaults.author` in `spellbook.yaml`.
 
 ---
 
@@ -329,9 +352,9 @@ Do not run plain `ruff format` instead. It uses ruff's default line length of
 88 where the pipeline configuration uses 130, so it splits lines `validate`
 had already accepted and the pack ends up further from passing.
 
-This is the only command that edits files in a pack, it runs only when you
-invoke it, and it applies the formatter alone -- lint findings are left for
-you, since fixing those is a judgement call.
+It changes only the formatting of a pack's Python files, and runs only when
+you invoke it -- lint findings are left for you, since fixing those is a
+judgement call.
 
 ---
 
@@ -352,8 +375,9 @@ python spellbook.py build --all -c my-content/spellbook.yaml
 If no packs are discovered, `build --all` and `validate-all` exit with a
 grepable `[ERROR]` rather than reporting success. This is deliberate: in CI a
 missing volume mount would otherwise produce a green pipeline and an empty
-release. SamplePack is excluded from discovery, so an instance holding only
-SamplePack counts as empty here; build it directly by name.
+release. SamplePack is excluded from discovery; build it directly by name. An
+instance holding only SamplePack, as `init` leaves it, gets an `[INFO]` and exit
+0 instead, so the CI files `init` writes pass until the first pack is created.
 
 The zip files appear in my-content/artifacts/:
 
@@ -404,7 +428,7 @@ As with every other command, `-c my-content/spellbook.yaml` names the content's 
 
 ### Upload output
 
-`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, and the missing-remote notice. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `logs/upload-<pack>/console.log` in the configured artefacts directory, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. To see every line on the console as well, add `--verbose` (or `-v`), or set `SPELLBOOK_VERBOSE=1`:
+`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, the missing-remote notice, and the note that a prompt script is left out of the pack's metadata listing, which reads as if the script were not uploaded, though it is. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `logs/upload-<pack>/console.log` in the configured artefacts directory, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. If the folder cannot be created (a read-only `artifacts/`, say), a `[WARN]` says so, every line is shown instead and none is kept, and a failure is still explained. To see every line on the console as well, add `--verbose` (or `-v`), or set `SPELLBOOK_VERBOSE=1`:
 
 ```bash
 python spellbook.py upload MyNewPack --platform --verbose -c my-content/spellbook.yaml
@@ -424,7 +448,7 @@ Validation errors are always printed in full, and `--verbose` prints the warning
 
 `upload` checks two things before it contacts the tenant, with or without `--skip-validation`, because both are about what is uploaded rather than whether the content is valid:
 
-- A pack without `README.md` is refused with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1: demisto-sdk copies the file into the uploaded pack and fails every upload without it. A pack without `.pack-ignore` or `.secrets-ignore` gets one `[WARN]` naming them (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded.
+- A pack without `README.md` is refused with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1: demisto-sdk copies the file into the uploaded pack and fails every upload without it. A pack without `.pack-ignore` or `.secrets-ignore` gets one `[WARN]` naming them (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded. A `pack_metadata.json` that is missing, empty, not a JSON object or starts with a UTF-8 byte-order mark is refused the same way (rule `pack_metadata_unreadable`, the finding `validate` gives): demisto-sdk cannot dump such a pack and crashes part-way through the upload.
 - Every item the target marketplace will leave out is named (rule `marketplace_drops_item`): an item whose own `marketplaces` list lacks the target, and, in one finding on `pack_metadata.json`, the items that inherit a pack-level list lacking it. demisto-sdk leaves such items out without a message and reports the upload as successful. The usual case is a prompt script marked `[platform]` uploaded with `--xsiam`. A `pack_metadata.json` with no `marketplaces` array, or an empty one, is read as demisto-sdk reads it, as `[xsoar, marketplacev2]`: named under `--platform`, and nothing to report under `--xsiam`. `--strict-marketplace` turns these into errors and refuses the upload before the tenant is contacted.
 
 ### When an upload fails
@@ -441,6 +465,16 @@ A third cause is named because it reads like a defect in the pack, and may not b
 - `upload_dry_run_failed`: the tenant refused the upload when its dry run of the install failed, with a bare error code (`Dry Run failed for pack installation, got error (38002)`). Nothing from this upload was installed. The cause is not known: no public reference explains the code, and the same unchanged content has been seen to install on a later attempt, so it can be a passing state of the tenant rather than a defect in the pack. Only that phrase is named; a dry-run refusal that gives some other cause is left as demisto-sdk reported it.
 
 Confirm in the console that the tenant shows no install in progress, then upload once more. If it fails the same way again, treat it as the tenant refusing this content and look at what changed in the pack since its last good install. No installed version is read after this one: the tenant has answered, and a version it lists would be an earlier install's. The exit code stays non-zero.
+
+Three more are named, so the failure says what happened rather than leaving demisto-sdk's bare report:
+
+- `upload_not_permitted`: the upload itself was refused as `Unauthorized`, after the tenant check read the tenant's version with the same key. The key can read but may not be allowed to install content; give it a role that may, such as Instance Administrator.
+- `upload_refused_by_page`: the upload was refused with a page rather than the tenant's API answer, usually a firewall's or proxy's HTML. The finding quotes the page's words. demisto-sdk cannot read such an answer and stops with a traceback, which is kept in the log rather than shown.
+- `upload_tenant_unreachable`: demisto-sdk could not reach the tenant moments after the tenant check did. Nothing was uploaded; upload again in a minute.
+
+A cluster-lock refusal answered with HTTP 403 is quoted without demisto-sdk's generic "Try checking your API key configuration.", which there points the wrong way.
+
+An upload stopped with Ctrl-C ends `[FAIL] Upload stopped (Ctrl-C)`, and one stopped with a SIGTERM, as a CI job's cancellation sends, ends `[FAIL] Upload stopped (SIGTERM)` (`docker stop` in the image): the pack may already have been sent, so check its installed version in the console before uploading again.
 
 ---
 
@@ -460,7 +494,7 @@ Set a specific version:
 python spellbook.py set-version MyNewPack 2.0.0 -c my-content/spellbook.yaml
 
 # Set version and create Git tag (stages all pack files)
-python spellbook.py set-version MyNewPack 2.0.0 --tag -c my-content/spellbook.yaml
+python spellbook.py set-version MyNewPack 2.0.0 --tag -m "What changed in 2.0.0" -c my-content/spellbook.yaml
 ```
 
 Bump version automatically:
@@ -479,11 +513,13 @@ python spellbook.py bump-version MyNewPack --minor -c my-content/spellbook.yaml
 python spellbook.py bump-version MyNewPack --major -c my-content/spellbook.yaml
 
 # Bump version and create a Git tag
-python spellbook.py bump-version MyNewPack --tag -c my-content/spellbook.yaml
+python spellbook.py bump-version MyNewPack --tag -m "Fix the widget parser" -c my-content/spellbook.yaml
 
 # Bump version with custom commit message (for CI/CD integration)
 python spellbook.py bump-version MyNewPack --tag -m "Closes #123" -c my-content/spellbook.yaml
 ```
+
+`--tag` commits the release note as it stands, so give the note with `-m`, which also becomes the commit message and the README history entry, or write `ReleaseNotes/<version>.md` first. Without either, Spellbook refuses rather than tag the placeholder note, and it refuses a tag that already exists, both before writing anything.
 
 ---
 
@@ -493,7 +529,7 @@ The following warnings can be safely ignored during normal operation:
 
 [INFO] "Could not get repository properties: Remote named 'origin' didn't exist"
 
-This message appears when your content repository is a local-only Git repository with no remote configured. It is expected behaviour for local-only development and does not affect building or validation. A content directory that is not a Git repository at all no longer prints it: the temporary repository Spellbook creates there is given a placeholder remote, `https://spellbook.invalid/local/packs.git`, which is never contacted. `upload` leaves the message out of the console either way; it stays in the upload log.
+demisto-sdk prints this, several times per pack, when your content repository is a local-only Git repository with no remote configured. It is expected behaviour for local-only development and does not affect building or validation, so `validate`, `validate-all`, `build` and `upload` leave it out of what they show; `--verbose` (or `SPELLBOOK_VERBOSE=1`) shows it, and `upload` also keeps it in the upload log. A content directory that is not a Git repository at all does not produce it: the temporary repository Spellbook creates there is given a placeholder remote, `https://spellbook.invalid/local/packs.git`, which is never contacted.
 
 [INFO] "AG100 validation in the pre-commit GitHub Action fails..."
 
@@ -522,7 +558,7 @@ All commands below assume you are in the gocortex-spellbook directory:
 | Show version | python spellbook.py version PackName -c my-content/spellbook.yaml |
 | Set version | python spellbook.py set-version PackName X.Y.Z -c my-content/spellbook.yaml |
 | Bump version | python spellbook.py bump-version PackName -c my-content/spellbook.yaml |
-| Bump and tag | python spellbook.py bump-version PackName --tag -c my-content/spellbook.yaml |
+| Bump and tag | python spellbook.py bump-version PackName --tag -m "What changed" -c my-content/spellbook.yaml |
 | Bump with message | python spellbook.py bump-version PackName --tag -m "Closes #123" -c my-content/spellbook.yaml |
 | Upload pack (to Cortex Platform) | python spellbook.py upload PackName --platform -c my-content/spellbook.yaml |
 | Upload to XSIAM (legacy) | python spellbook.py upload PackName --xsiam -c my-content/spellbook.yaml |

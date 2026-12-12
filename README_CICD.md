@@ -24,8 +24,8 @@ docker pull ghcr.io/gocortexio/spellbook:latest
 
 `:latest` does not say which build you got. `spellbook --version` reports the
 commit an image was built from, so it can confirm what you are actually
-running: an image published by CI prints `1.25.11 (<commit>)`, while one built
-locally with `docker build` prints `1.25.11 (local build, unstamped)`. Images
+running: an image published by CI prints `1.27.0 (<commit>)`, while one built
+locally with `docker build` prints `1.27.0 (local build, unstamped)`. Images
 published before 1.24.0 predate the build stamp and report a bare version with
 no identifier, so match the image ID to tell those apart. The stamp cannot
 distinguish two local builds from each other: every local build is unstamped.
@@ -40,7 +40,7 @@ Create a content instance with CI enabled (this is the default):
 
 ```bash
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook init my-content --author "Your Organisation"
 ```
@@ -168,9 +168,9 @@ For subsequent releases, increment the version:
 ```bash
 # Set version, stage all pack files, commit and tag in one command
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
-  ghcr.io/gocortexio/spellbook set-version SamplePack 1.1.0 --tag
+  ghcr.io/gocortexio/spellbook set-version SamplePack 1.1.0 --tag -m "What changed in 1.1.0"
 
 # Push the commit and tag
 git push && git push origin SamplePack-v1.1.0
@@ -185,42 +185,42 @@ Spellbook provides the bump-version command to automatically increment pack vers
 ```bash
 # Bump revision (1.0.0 -> 1.0.1) - default behaviour
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook bump-version SamplePack
 
 # Bump revision explicitly (1.0.0 -> 1.0.1)
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook bump-version SamplePack --revision
 
 # Bump minor version (1.0.0 -> 1.1.0)
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook bump-version SamplePack --minor
 
 # Bump major version (1.0.0 -> 2.0.0)
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook bump-version SamplePack --major
 
 # Bump version and create a Git tag for CI/CD triggering
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
-  ghcr.io/gocortexio/spellbook bump-version SamplePack --tag
+  ghcr.io/gocortexio/spellbook bump-version SamplePack --tag -m "Fix the widget parser"
 
 # Bump with custom commit message (for auto-closing issues)
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook bump-version SamplePack --tag -m "Closes #123"
 ```
 
-The --tag flag creates a Git tag in the format PackName-vX.Y.Z which triggers the build workflow automatically. Use --message or -m to specify a custom commit message for CI/CD integration (e.g., auto-closing issues). Mounting your git config allows the container to use your Git identity for commits and tags.
+The --tag flag creates a Git tag in the format PackName-vX.Y.Z which triggers the build workflow automatically. Use --message or -m to specify a custom commit message for CI/CD integration (e.g., auto-closing issues). --tag commits the release note as it stands, so give the note with -m, which also becomes the commit message and the README history entry, or write ReleaseNotes/<version>.md first. Without either, Spellbook refuses rather than tag the placeholder note, and it refuses a tag that already exists, both before writing anything. Mounting your git config allows the container to use your Git identity for commits and tags.
 
 ---
 
@@ -294,7 +294,7 @@ Upload to Cortex Platform:
 
 ```bash
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   -e DEMISTO_BASE_URL="https://your-instance.xdr.paloaltonetworks.com" \
   -e DEMISTO_API_KEY="your-api-key" \
@@ -306,7 +306,7 @@ Upload with insecure connection (skip certificate validation):
 
 ```bash
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   -e DEMISTO_BASE_URL="https://your-instance.xdr.paloaltonetworks.com" \
   -e DEMISTO_API_KEY="your-api-key" \
@@ -331,7 +331,7 @@ Then use --env-file to load the credentials:
 
 ```bash
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   --env-file .env \
   ghcr.io/gocortexio/spellbook upload Packs/SamplePack --platform
@@ -350,7 +350,7 @@ The .env file is included in .gitignore by default to prevent accidental commits
 
 ### Upload output
 
-`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, and the missing-remote notice. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `artifacts/logs/upload-<pack>/console.log`, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. In CI the folder survives the container only if `artifacts` is mounted; on a failed upload, keep it as a job artefact or re-run with `-e SPELLBOOK_VERBOSE=1` to put everything in the job log.
+`upload` prints one `Uploading <pack> to <url>...` line, then demisto-sdk's own output without the lines that only report progress: its own uploading line, the temporary copy of the pack it zipped, the landing-page notice every repository other than demisto/content gets, the missing-remote notice, and the note that a prompt script is left out of the pack's metadata listing, which reads as if the script were not uploaded, though it is. Upload results, failures, validation findings and questions are always shown. Every line, shown or not, is written to `artifacts/logs/upload-<pack>/console.log`, next to demisto-sdk's own debug log; each upload of the pack replaces them, and a failed upload names the folder. If the folder cannot be created (a read-only `artifacts/`, say), a `[WARN]` says so, every line is shown instead and none is kept, and a failure is still explained. In CI the folder survives the container only if `artifacts` is mounted; on a failed upload, keep it as a job artefact or re-run with `-e SPELLBOOK_VERBOSE=1` to put everything in the job log.
 
 Validation warnings are counted in one grepable line instead of being printed again, `[WARN] <pack>: N validation warnings (<rules>); run: spellbook validate <pack> for details` (with `-c <config>` after the pack when upload was given one); a CI job that runs `validate` before `upload` already has them in full. Validation errors are always printed in full.
 
@@ -369,6 +369,16 @@ A third cause is named because it reads like a defect in the pack, and may not b
 
 Confirm in the console that the tenant shows no install in progress, then re-run the upload once. If it fails the same way again, treat it as the tenant refusing this content and look at what changed in the pack since its last good install. No installed version is read after this one: the tenant has answered, and a version it lists would be an earlier install's. The job still fails.
 
+Three more are named, so the failure says what happened rather than leaving demisto-sdk's bare report:
+
+- `upload_not_permitted`: the upload itself was refused as `Unauthorized`, after the tenant check read the tenant's version with the same key. The key can read but may not be allowed to install content; give it a role that may, such as Instance Administrator.
+- `upload_refused_by_page`: the upload was refused with a page rather than the tenant's API answer, usually a firewall's or proxy's HTML. The finding quotes the page's words. demisto-sdk cannot read such an answer and stops with a traceback, which is kept in the log rather than shown.
+- `upload_tenant_unreachable`: demisto-sdk could not reach the tenant moments after the tenant check did. Nothing was uploaded; upload again in a minute.
+
+A cluster-lock refusal answered with HTTP 403 is quoted without demisto-sdk's generic "Try checking your API key configuration.", which there points the wrong way.
+
+An upload stopped with Ctrl-C ends `[FAIL] Upload stopped (Ctrl-C)`, and one stopped with `docker stop` (which a CI job's cancellation also sends) ends `[FAIL] Upload stopped (docker stop)`: the pack may already have been sent, so check its installed version in the console before uploading again.
+
 ### Pre-flight checks
 
 Before contacting the tenant, `spellbook upload` runs two checks, with or without `--skip-validation`, because both are about what is uploaded rather than whether the content is valid.
@@ -382,7 +392,7 @@ A missing or empty array is read as demisto-sdk reads it, as its default `[xsoar
 
 It then names every item the target will leave out (rule `marketplace_drops_item`): an item whose own `marketplaces` list lacks the target, and, in one finding on `pack_metadata.json`, the items that inherit a pack-level list lacking it. demisto-sdk leaves such items out without a message and reports the upload as successful; the usual case is a prompt script marked `[platform]` uploaded with `--xsiam`. Newly scaffolded packs already include `"platform"`, so the pack-level check mostly affects pre-existing packs. Pass `--strict-marketplace` to make every marketplace finding an error that refuses the upload before the tenant is contacted.
 
-The pack-file check refuses a pack without `README.md` with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1, so the job fails before the tenant is contacted: demisto-sdk copies the file into the uploaded pack and fails every upload without it. It gives one `[WARN]` naming `.pack-ignore` or `.secrets-ignore` if the pack lacks either (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded.
+The pack-file check refuses a pack without `README.md` with an `[ERROR]` (rule `missing_pack_readme`) and exit code 1, so the job fails before the tenant is contacted: demisto-sdk copies the file into the uploaded pack and fails every upload without it. It gives one `[WARN]` naming `.pack-ignore` or `.secrets-ignore` if the pack lacks either (rule `missing_pack_files`), and the upload goes ahead. demisto-sdk's PA128 fails `validate` and `build` until all three exist. Empty files are enough; `.pack-ignore` and `.secrets-ignore` are read by demisto-sdk and are not uploaded. A `pack_metadata.json` that is missing, empty, not a JSON object or starts with a UTF-8 byte-order mark is refused the same way (rule `pack_metadata_unreadable`, the finding `validate` gives): demisto-sdk cannot dump such a pack and crashes part-way through the upload.
 
 ---
 
@@ -414,7 +424,7 @@ The solution is to run the container as the same user as the runner:
       build --all --no-validate
 ```
 
-The --user flag ensures the container process runs with the same UID/GID as the runner, allowing it to write to directories created by the runner.
+The --user flag ensures the container process runs with the same UID/GID as the runner, allowing it to write to directories created by the runner. The image has no home directory for that user (HOME is /), so Spellbook gives demisto-sdk a temporary one. The example passes --no-validate. Validation needs a git repository, and with these per-folder mounts Spellbook makes a temporary one in /content, which is the image's own directory and belongs to UID 1000, so the runner's UID cannot write it. To validate in the same step, mount the whole checkout instead (`-v ${{ github.workspace }}:/repo -w /repo`): it has its own .git, and the runner's UID can write it.
 
 Also ensure your workflow uses ${{ github.workspace }} for volume mounts:
 
@@ -446,11 +456,11 @@ When the content directory is not a Git repository - a job that copies the conte
 
 [INFO] "Could not get repository properties: Remote named 'origin' didn't exist"
 
-This warning can be safely ignored. It appears because demisto-sdk expects a specific Git remote configuration that may differ in CI environments. When the content directory is not a Git repository, the temporary repository Spellbook creates is given a placeholder remote, `https://spellbook.invalid/local/packs.git`, which is never contacted, so the warning does not appear.
+This warning can be safely ignored. It appears because demisto-sdk expects a specific Git remote configuration that may differ in CI environments, and `validate`, `validate-all`, `build` and `upload` leave it out of what they show; `-e SPELLBOOK_VERBOSE=1` shows it. When the content directory is not a Git repository, the temporary repository Spellbook creates is given a placeholder remote, `https://spellbook.invalid/local/packs.git`, which is never contacted, so the warning does not appear.
 
 [INFO] The validate step no longer prints demisto-sdk's "Validate summary"
 
-When demisto-sdk passed, `validate`, `validate-all` and `build` leave out the summary it writes for a demisto/content pull request: the AG100 note and the "can be force merged" banner. A failure's summary, which names the failing codes, is still printed whole, and `validate --json` is unchanged. A pack's `.gitkeep` files are now one `[WARN]` finding (`rule: gitkeep_present`) rather than a line each. Add `-e SPELLBOOK_VERBOSE=1` to the `docker run` step to print everything, including the temporary Git repository Spellbook sets up when the content is not a repository.
+When demisto-sdk passed, `validate`, `validate-all` and `build` leave out the summary it writes for a demisto/content pull request: the AG100 note and the "can be force merged" banner. A failure's summary, which names the failing codes, is still printed whole, and `validate --json` is unchanged; when it names none, as for a `BA102`, the closing line does (`demisto-sdk failed for MyPack on: BA102`). A pack's `.gitkeep` files are now one `[WARN]` finding (`rule: gitkeep_present`) rather than a line each. Add `-e SPELLBOOK_VERBOSE=1` to the `docker run` step to print everything, including the temporary Git repository Spellbook sets up when the content is not a repository.
 
 [INFO] demisto-sdk's Python version warning is missing
 

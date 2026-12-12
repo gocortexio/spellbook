@@ -14,13 +14,17 @@ to it, being logged while the SDK imports, before the threshold is applied.
 
 So the SDK runs at its default threshold and its output is streamed through
 here, line by line, and only lines matching SDK_NOISE_PATTERNS are dropped.
-Anything else passes untouched and at once, colour included. Every line,
-dropped or not, is written to a log file, which the caller names when the SDK
-fails; when there is no log, nothing is dropped.
+Anything else passes untouched and at once, colour included, except a
+traceback, which is held until the SDK exits or asks a question
+(SDK_PROMPT_PATTERN) and then shown, unless it is a crash the caller explains
+in a finding of its own (SDK_EXPLAINED_CRASHES).
+Every line, dropped or not, is written to a log file, which the caller names
+when the SDK fails; when there is no log, nothing is dropped or held.
 
 validate captures the SDK's output whole instead, parses all of it, and drops
-from what it shows only the pull-request summary of a run that passed
-(SDK_VALIDATE_PASS_PATTERNS); its --verbose shows that too.
+from what it shows the same SDK_NOISE_PATTERNS, and the pull-request summary
+of a run that passed (SDK_VALIDATE_PASS_PATTERNS). That covers validate,
+validate-all and build; --verbose or SPELLBOOK_VERBOSE shows both.
 """
 
 import contextlib
@@ -47,6 +51,11 @@ SDK_NOISE_PATTERNS = (
     # pack.py dump(): the pack was written to a temporary directory to be
     # zipped. Progress, not a result.
     (re.compile(r"Dumped pack .+\."), None),
+    # pack_metadata.py: a prompt-backed script (isllm) is left out of the
+    # pack's metadata listing, not of the upload, whose zip holds it. Logged
+    # at INFO during the --platform upload such a script needs, it read as
+    # the prompt being skipped.
+    (re.compile(r"Skipping .+ in metadata creation: item is under Agentix Script and is_llm=True\."), None),
     # The entries below are other lines' fallbacks, for as long as their
     # causes are not fixed at the source. Each is retired with its fix.
     # git_content_config.py: the content repository has no `origin` remote
@@ -61,6 +70,44 @@ SDK_NOISE_PATTERNS = (
         re.compile(r"\S*landingPage_sections\.json"),
     ),
 )
+
+
+# The first line of a Python traceback. From it to the end of the SDK's output,
+# or to a question it asks, lines are held back, so that a crash spellbook
+# explains can be left out of the console; any other is shown once the SDK has
+# exited.
+SDK_TRACEBACK_START = "Traceback (most recent call last):"
+
+# demisto-sdk upload's only question, uploader.py's "Are you sure you want to
+# continue? y/[N]", logged as a line of its own before input() waits. A
+# traceback the SDK logs and carries on from looks no different from a crash
+# until it exits, so the question arriving while lines are held shows them and
+# itself at once, rather than sitting unseen while the SDK waits. 1.39.15 asks
+# it only of a .zip, which upload never passes; this keeps the question
+# answerable, as run_sdk_streamed promises, if a later version asks it of a
+# pack directory. Matched with colour removed and trailing space stripped.
+SDK_PROMPT_PATTERN = re.compile(r".+ y/\[N\]")
+
+# upload/tools.py parse_error_response json-decodes the body of every Bad
+# Request or Forbidden answer to an upload, and dies on one that is not JSON,
+# such as a firewall's or proxy's HTML page: three chained tracebacks, about 95
+# lines, with the page's own words buried in an exception's repr. Matched on
+# the SDK's output with colour removed and trailing space stripped, so only a
+# run that ended in that crash matches. tenant.describe_page_refusal names it.
+SDK_PAGE_REFUSAL_CRASH = re.compile(
+    r"in parse_error_response\n(?:[^\n]*\n)*[^\n]*JSONDecodeError: input: [^\n]*\Z"
+)
+
+# Crashes the caller explains in a finding of its own, so their traceback is
+# kept out of the console and left in the log. Each must be one the caller
+# always names when it matches.
+SDK_EXPLAINED_CRASHES = (SDK_PAGE_REFUSAL_CRASH,)
+
+
+def explained_crash(output: str) -> bool:
+    """Return True when output ends in a crash SDK_EXPLAINED_CRASHES names."""
+    plain = ANSI_ESCAPE_PATTERN.sub("", output).rstrip()
+    return any(pattern.search(plain) for pattern in SDK_EXPLAINED_CRASHES)
 
 
 # demisto-sdk validate's closing summary, written for a demisto/content pull
@@ -86,6 +133,17 @@ SDK_VALIDATE_PASS_PATTERNS = (
     (re.compile(r"#{77}"), None),
     (re.compile(r"Please note that the PR can be force merged from the validation perspective\."), None),
     (re.compile(r"#{76}"), re.compile(r"")),
+)
+
+
+# The two lines demisto-sdk's BA102 message carries after its finding line:
+# the content types validate supports, and advice to run `demisto-sdk
+# format`, which is not a spellbook command and cannot repair a file that
+# does not parse. validate names the item and its parse error itself
+# (pack_builder.describe_unparsed_items); --verbose shows them.
+SDK_VALIDATE_HINT_PATTERNS = (
+    (re.compile(r"The validate command supports: .*"), None),
+    (re.compile(r"To fix this issue, please try to run `demisto-sdk format` on the file\."), None),
 )
 
 
@@ -128,7 +186,7 @@ def run_sdk_streamed(cmd, env, cwd, log_path: Path | None, verbose: bool = False
     stderr is merged into stdout so the two keep their order, as they had on a
     terminal. stdin is inherited, so a prompt the SDK asks is still answerable:
     it ends its prompt line with a newline, so the line reaches the screen
-    before the SDK waits.
+    before the SDK waits, and a held traceback is shown with it.
 
     Args:
         cmd: The demisto-sdk command line.
@@ -136,9 +194,9 @@ def run_sdk_streamed(cmd, env, cwd, log_path: Path | None, verbose: bool = False
         cwd: The directory to run it from.
         log_path: Where to write every line, dropped or not, replacing what
             was there. None when no log can be written, and then nothing is
-            dropped either: a hidden line must stay somewhere. The same holds
-            when the file cannot be opened.
-        verbose: Show every line, dropping nothing.
+            dropped or held either: a hidden line must stay somewhere. The
+            same holds when the file cannot be opened.
+        verbose: Show every line, dropping and holding nothing.
 
     Returns:
         The SDK's exit code.
@@ -158,6 +216,7 @@ def run_sdk_streamed(cmd, env, cwd, log_path: Path | None, verbose: bool = False
             except OSError:
                 log = None
         show_all = verbose or log is None
+        held = []
         process = stack.enter_context(subprocess.Popen(
             cmd,
             stdout=subprocess.PIPE,
@@ -173,11 +232,24 @@ def run_sdk_streamed(cmd, env, cwd, log_path: Path | None, verbose: bool = False
             if log is not None:
                 log.write(line)
                 log.flush()
-            if show_all or line_filter.keep(line):
+            plain = ANSI_ESCAPE_PATTERN.sub("", line).rstrip("\r\n")
+            if not show_all and (held or plain == SDK_TRACEBACK_START):
+                held.append(line)
+                if SDK_PROMPT_PATTERN.fullmatch(plain.rstrip()):
+                    for held_line in held:
+                        if line_filter.keep(held_line):
+                            click.echo(held_line, nl=False, color=True)
+                    held = []
+            elif show_all or line_filter.keep(line):
                 # color=True: click strips escapes into a pipe, and `docker run`
                 # without -t is a pipe. The SDK's colour reached it before.
                 click.echo(line, nl=False, color=True)
-        return process.wait()
+        returncode = process.wait()
+        if held and not explained_crash("".join(held)):
+            for line in held:
+                if line_filter.keep(line):
+                    click.echo(line, nl=False, color=True)
+        return returncode
 
 
 def display_path(path: Path) -> str:

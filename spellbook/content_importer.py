@@ -18,6 +18,7 @@ from typing import Any
 import yaml
 
 from . import HOUSE_FROM_VERSION
+from .rule_importer import symlink_refusal
 from .xsiam_validator import _Yaml12BoolLoader
 
 # A fromversion the floor comparison can read: dotted numbers, as 8.4.0.
@@ -29,6 +30,40 @@ ACCEPTED_CORRELATION_INPUT = (
     "export), one rule as a YAML mapping, or several as a YAML list or as "
     "YAML documents separated by ---"
 )
+
+
+class _DuplicateKey(ValueError):
+    """A key given twice in one mapping of a rule, JSON or YAML."""
+
+    def __init__(self, key: Any, position: tuple[int, int] | None = None):
+        super().__init__(f"found duplicate key {key!r}")
+        self.key = key
+        self.position = position
+
+    def refusal(self) -> str:
+        """What to say: the key, where it is when known, and what to do."""
+        where = (
+            f" (line {self.position[0]}, column {self.position[1]})"
+            if self.position else ""
+        )
+        return f"{self.key} is given twice in one rule{where} - keep one and summon again"
+
+
+def _json_key_position(content: str, key: Any) -> tuple[int, int] | None:
+    """Where the second of a key given twice is, if the text says so plainly.
+
+    json.loads tells its object_pairs_hook nothing about position. When the
+    key appears exactly twice as a key, the second is the one refused; in an
+    export of many rules it appears in each, so no position is guessed.
+    """
+    if not isinstance(key, str):
+        return None
+    found = list(re.finditer(re.escape(json.dumps(key)) + r"\s*:", content))
+    if len(found) != 2:
+        return None
+    offset = found[1].start()
+    line_start = content.rfind("\n", 0, offset) + 1
+    return content.count("\n", 0, offset) + 1, offset - line_start + 1
 
 
 class _AuthoredRuleLoader(_Yaml12BoolLoader):
@@ -48,10 +83,8 @@ class _AuthoredRuleLoader(_Yaml12BoolLoader):
             key = self.construct_object(key_node, deep=True)
             try:
                 if key in seen:
-                    raise yaml.constructor.ConstructorError(
-                        "while constructing a mapping", node.start_mark,
-                        f"found duplicate key {key!r}", key_node.start_mark,
-                    )
+                    mark = key_node.start_mark
+                    raise _DuplicateKey(key, (mark.line + 1, mark.column + 1))
                 seen.add(key)
             except TypeError:
                 # Unhashable: the base class refuses it with its own message.
@@ -64,7 +97,7 @@ def _refuse_duplicate_json_keys(pairs: list) -> dict:
     result = {}
     for key, value in pairs:
         if key in result:
-            raise ValueError(f"found duplicate key {key!r} in a JSON object")
+            raise _DuplicateKey(key)
         result[key] = value
     return result
 
@@ -86,13 +119,61 @@ def _describe(value: Any) -> str:
     return f"a {type(value).__name__}"
 
 
-def _yaml_problem(error: yaml.YAMLError) -> str:
-    """One line saying what the YAML parser refused, and where."""
+# What an unclosed opener is called, by the context PyYAML names it in.
+_UNCLOSED = {
+    "while scanning a quoted scalar": "the quoted value",
+    "while parsing a flow sequence": "the [",
+    "while parsing a flow mapping": "the {",
+}
+
+
+def _yaml_problem(error: yaml.YAMLError, content: str = "") -> str:
+    """One line saying what the YAML parser refused, and where.
+
+    PyYAML's own text for a reader error names a character code, "<unicode
+    string>" and an offset; for an unclosed quote or bracket it names the end
+    of the input and not where it was opened. Both are said in the author's
+    terms instead.
+    """
+    if isinstance(error, yaml.reader.ReaderError) and isinstance(error.character, int):
+        offset = error.position
+        line = content.count("\n", 0, offset) + 1
+        column = offset - (content.rfind("\n", 0, offset) + 1) + 1
+        what = (
+            "a control character" if _is_control(chr(error.character))
+            else "a character YAML does not allow"
+        )
+        return f"{what} (0x{error.character:02X}) at line {line}, column {column} - remove it"
     problem = getattr(error, "problem", None)
     mark = getattr(error, "problem_mark", None)
+    opened = _UNCLOSED.get(getattr(error, "context", None))
+    start = getattr(error, "context_mark", None)
+    if (opened and start is not None and problem
+            and ("end of stream" in problem or "<stream end>" in problem)):
+        return (
+            f"{opened} opened at line {start.line + 1}, column {start.column + 1} "
+            f"is never closed"
+        )
     if problem and mark is not None:
         return f"{problem} at line {mark.line + 1}, column {mark.column + 1}"
     return " ".join(str(error).split())
+
+
+def _is_control(ch: str) -> bool:
+    """A C0 control other than a line break or tab, DEL, or a C1 control.
+
+    Each is written escaped (\\a, \\x7F, \\x9B) on a double-quoted line.
+    """
+    code = ord(ch)
+    return (code < 32 and ch not in "\n\r\t") or 0x7F <= code <= 0x9F
+
+
+def _yaml_escape(ch: str) -> str:
+    """The escape PyYAML writes a control character as, such as \\a."""
+    replacement = yaml.emitter.Emitter.ESCAPE_REPLACEMENTS.get(ch)
+    if replacement is not None:
+        return "\\" + replacement
+    return f"\\x{ord(ch):02X}"
 
 
 def _version_key(version: str, length: int) -> tuple[int, ...]:
@@ -261,10 +342,7 @@ class CorrelationImporter:
 
         correlation_dir = pack_path / "CorrelationRules"
         if correlation_dir.is_symlink():
-            raise ValueError(
-                "CorrelationRules directory is a symlink; refusing to write "
-                "through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal("CorrelationRules"))
         correlation_dir.mkdir(exist_ok=True)
         return correlation_dir
 
@@ -282,12 +360,27 @@ class CorrelationImporter:
         Returns:
             List of results with file paths and status.
         """
+        # A file saved on Windows starts with a byte-order mark, and `type
+        # file | docker run -i` passes it through. json.loads refuses it, so
+        # an export that was routed here by its [ was then called invalid.
+        json_content = json_content.removeprefix("\ufeff")
+        # A key given twice is refused, as the authored route refuses it:
+        # json.loads keeps the last value and the first is silently gone.
         try:
-            rules = json.loads(json_content)
+            rules = json.loads(json_content, object_pairs_hook=_refuse_duplicate_json_keys)
+        except _DuplicateKey as e:
+            e.position = _json_key_position(json_content, e.key)
+            raise ValueError(e.refusal())
         except json.JSONDecodeError as e:
             if "control character" in str(e).lower() or "invalid control" in str(e).lower():
                 try:
-                    rules = json.loads(json_content, strict=False)
+                    rules = json.loads(
+                        json_content, strict=False,
+                        object_pairs_hook=_refuse_duplicate_json_keys,
+                    )
+                except _DuplicateKey as e2:
+                    e2.position = _json_key_position(json_content, e2.key)
+                    raise ValueError(e2.refusal())
                 except json.JSONDecodeError as e2:
                     raise ValueError(f"Invalid JSON: {e2}")
             else:
@@ -314,7 +407,7 @@ class CorrelationImporter:
         # JSON cannot carry a raw control character, but it can carry an
         # escaped one ("\u0007"), which the YAML route already names.
         return self._place_rules(
-            rules, pack_name, check_control=True, authored=False
+            rules, pack_name, check_control=True, authored=False, json_syntax=True
         )
 
     def parse_authored(self, content: str) -> list[dict]:
@@ -342,15 +435,24 @@ class CorrelationImporter:
         """
         try:
             documents = [json.loads(
-                content, strict=False, object_pairs_hook=_refuse_duplicate_json_keys
+                content.removeprefix("\ufeff"), strict=False,
+                object_pairs_hook=_refuse_duplicate_json_keys,
             )]
+        except _DuplicateKey as e:
+            # Readable JSON: falling back to YAML reported a tab instead.
+            e.position = _json_key_position(content, e.key)
+            raise ValueError(e.refusal())
         except ValueError:
             try:
                 documents = list(yaml.load_all(content, Loader=_AuthoredRuleLoader))
+            except _DuplicateKey as e:
+                raise ValueError(e.refusal())
             except yaml.YAMLError as e:
+                # Input that opens with [ never comes here, so it was never
+                # "neither a JSON array nor" YAML.
                 raise ValueError(
-                    f"The input is neither a JSON array nor YAML that can be read "
-                    f"({_yaml_problem(e)}). {ACCEPTED_CORRELATION_INPUT}"
+                    f"The input is not YAML that can be read: "
+                    f"{_yaml_problem(e, content)}. {ACCEPTED_CORRELATION_INPUT}"
                 )
 
         documents = [document for document in documents if document is not None]
@@ -397,10 +499,16 @@ class CorrelationImporter:
             List of results with file paths and status.
         """
         rules = self.parse_authored(yaml_content)
-        return self._place_rules(rules, pack_name, check_control=True, authored=True)
+        # A single JSON object is authored too; advice quoting a field then
+        # quotes it as JSON does.
+        json_syntax = yaml_content.lstrip(self.JSON_ARRAY_LEAD).startswith("{")
+        return self._place_rules(
+            rules, pack_name, check_control=True, authored=True, json_syntax=json_syntax
+        )
 
     def _place_rules(
-        self, rules: list[dict], pack_name: str, check_control: bool, authored: bool
+        self, rules: list[dict], pack_name: str, check_control: bool, authored: bool,
+        json_syntax: bool = False,
     ) -> list[dict]:
         """Place rules in the pack, one result per rule, a refusal included.
 
@@ -409,6 +517,7 @@ class CorrelationImporter:
             pack_name: Target pack name.
             check_control: Name the fields holding a control character.
             authored: The rules were authored as YAML, not exported.
+            json_syntax: The input was written as JSON.
 
         Returns:
             List of results with file paths and status.
@@ -429,23 +538,37 @@ class CorrelationImporter:
             try:
                 warnings = self._check_location_disclosure(rule)
                 if check_control:
-                    affected = self._check_control_characters(rule)
-                    if affected:
-                        warnings.append(f"control characters found in: {', '.join(affected)}")
+                    warnings.extend(
+                        f"{path} holds a control character (written escaped, as "
+                        f"{escape}) - remove it unless it is meant"
+                        for path, escape in self._check_control_characters(rule)
+                    )
                 result = self._place_rule(
                     rule, correlation_dir, i, len(rules),
-                    existing, taken, seen_ids, seen_names, authored,
+                    existing, taken, seen_ids, seen_names, authored, json_syntax,
                 )
                 result["warnings"] = warnings + result["warnings"]
                 results.append(result)
             except Exception as e:
                 name = rule.get("name")
+                error = str(e)
+                # "[Errno 13] Permission denied: '/content/...'" named neither
+                # the cause nor the fix; the caller says that once, after all
+                # the rules, from "os_error".
+                if isinstance(e, OSError):
+                    where = Path(e.filename).name if e.filename else "the file"
+                    error = f"cannot write {where}: {e.strerror or e}"
                 results.append({
                     "index": i,
                     "total": len(rules),
-                    "name": name if isinstance(name, str) and name.strip() else "unknown",
+                    # Its place in the input, not "unknown" for every one.
+                    "name": (
+                        name if isinstance(name, str) and name.strip()
+                        else f"rule {i} of {len(rules)}"
+                    ),
                     "success": False,
-                    "error": str(e),
+                    "error": error,
+                    "os_error": e if isinstance(e, OSError) else None,
                     "warnings": [],
                     "info": [],
                 })
@@ -494,6 +617,7 @@ class CorrelationImporter:
         seen_ids: dict[str, tuple[int, str | None]],
         seen_names: dict[str, int],
         authored: bool,
+        json_syntax: bool = False,
     ) -> dict:
         """Write one rule, resolving its identity against the pack.
 
@@ -535,8 +659,10 @@ class CorrelationImporter:
             "warnings" lists.
         """
         name = rule.get("name")
-        if name is None or (isinstance(name, str) and not name.strip()):
+        if name is None:
             raise ValueError("Rule missing 'name' field")
+        if isinstance(name, str) and not name.strip():
+            raise ValueError("'name' is blank")
         if not isinstance(name, str):
             raise ValueError(f"'name' must be a string, not {_describe(name)}")
 
@@ -571,21 +697,45 @@ class CorrelationImporter:
         if carried is not None:
             holders = [entry for entry in existing.values() if entry["id"] == carried]
             if len(holders) > 1:
+                # Said with the step that resolves it, as the namesakes
+                # refusal is: "resolve that duplicate" named none.
+                files = [entry["filename"] for entry in holders]
+                if len(files) == 2:
+                    both, step = "both hold", "give one of them a new global_rule_id or remove it"
+                else:
+                    both, step = "all hold", "give all but one of them a new global_rule_id or remove them"
                 raise ValueError(
-                    f"global_rule_id {carried} is already held by "
-                    f"{', '.join(entry['filename'] for entry in holders)} - resolve "
-                    f"that duplicate before summoning"
+                    f"{', '.join(files[:-1])} and {files[-1]} {both} global_rule_id "
+                    f"{carried} - {step}, then summon again"
                 )
             if holders:
                 target = holders[0]
                 elsewhere = [entry for entry in namesakes if entry is not target]
+                if len(namesakes) > 1:
+                    raise ValueError(self._namesakes_refusal(namesakes))
                 if elsewhere:
+                    other = elsewhere[0]
+                    update_holder = (
+                        f"to update {target['name']}, name the rule '{target['name']}'"
+                        if target["name"] is not None
+                        else f"to update {target['filename']}, give this rule a name "
+                             f"no other file holds"
+                    )
+                    update_namesake = (
+                        f"to update {name}, set global_rule_id to {other['id']}"
+                        if other["id"] is not None
+                        else f"to update {name}, remove global_rule_id from this rule"
+                    )
                     raise ValueError(
                         f"{target['filename']} holds this rule's global_rule_id "
-                        f"but {elsewhere[0]['filename']} holds a rule of this name "
-                        f"- resolve which one this is before summoning"
+                        f"but {other['filename']} holds a rule of this name - "
+                        f"{update_holder}; {update_namesake}"
                     )
             else:
+                # Two files of one name: no id can choose between them, as
+                # any id is refused by one of the checks here.
+                if len(namesakes) > 1:
+                    raise ValueError(self._namesakes_refusal(namesakes))
                 differing = [entry for entry in namesakes if entry["id"] is not None]
                 if differing:
                     raise ValueError(
@@ -596,20 +746,11 @@ class CorrelationImporter:
                         f"{differing[0]['id']} to update that rule, or rename this "
                         f"one if it is a different rule"
                     )
-                if len(namesakes) > 1:
-                    raise ValueError(
-                        f"{', '.join(entry['filename'] for entry in namesakes)} all "
-                        f"hold a rule of this name - resolve that before summoning"
-                    )
                 target = namesakes[0] if namesakes else None
             rule_id = carried
         else:
             if len(namesakes) > 1:
-                raise ValueError(
-                    f"{', '.join(entry['filename'] for entry in namesakes)} all hold "
-                    f"a rule of this name - add global_rule_id to say which one "
-                    f"this updates"
-                )
+                raise ValueError(self._namesakes_refusal(namesakes))
             target = namesakes[0] if namesakes else None
             if target is not None and target["id"] is not None:
                 rule_id = target["id"]
@@ -636,7 +777,14 @@ class CorrelationImporter:
             while filename.lower() in taken:
                 filename = f"{plain[:-len('.yml')]}_{suffix}.yml"
                 suffix += 1
-            if filename != plain:
+            if not re.search(r"[A-Za-z0-9]", name):
+                # Two non-Latin names do not collide: both fall back to the
+                # same stem, so the second was blamed on a collision.
+                info.append(
+                    f"the name has no letter or digit a file name can use, so "
+                    f"the file is {filename}"
+                )
+            elif filename != plain:
                 warnings.append(self._collision_warning(output_dir, existing, plain, filename))
             taken.add(filename.lower())
 
@@ -644,6 +792,8 @@ class CorrelationImporter:
         try:
             file_path.resolve().relative_to(output_dir.resolve())
         except ValueError:
+            if file_path.is_symlink():
+                raise ValueError(symlink_refusal(f"{output_dir.name}/{filename}", "file"))
             raise ValueError(
                 f"Generated file path '{file_path}' resolves outside the "
                 f"output directory '{output_dir}'; refusing to write"
@@ -673,15 +823,16 @@ class CorrelationImporter:
         elif rule.get("fromversion") is None:
             info.append(f"added fromversion {cleaned['fromversion']} (the rule carried none)")
         else:
-            warnings.extend(self._check_fromversion(cleaned["fromversion"]))
+            warnings.extend(self._check_fromversion(cleaned["fromversion"], json_syntax))
         warnings.extend(self._unblockable_text(cleaned))
         dropped = [key for key in rule if key not in cleaned]
         if authored and dropped:
             warnings.append(
                 f"left out {', '.join(str(key) for key in dropped)}: summon never "
-                f"writes rule_id, simple_schedule, lookup_mapping or an empty "
-                f"value, nor user_defined_severity or user_defined_category "
-                f"unless severity or alert_category is 'User Defined'"
+                f"writes rule_id, simple_schedule, lookup_mapping or a null "
+                f"value (alert_type aside), nor user_defined_severity or "
+                f"user_defined_category unless severity or alert_category is "
+                f"'User Defined'"
             )
 
         file_path.write_text(self._to_yaml(cleaned), encoding="utf-8")
@@ -706,6 +857,24 @@ class CorrelationImporter:
             "info": info,
             "warnings": warnings,
         }
+
+    @staticmethod
+    def _namesakes_refusal(namesakes: list[dict]) -> str:
+        """Refuse a name two or more files hold: only renaming one resolves it.
+
+        "add global_rule_id to say which one this updates" could never work:
+        whichever id is given, another check refuses the other file's name.
+        """
+        files = [entry["filename"] for entry in namesakes]
+        if len(files) == 2:
+            return (
+                f"{files[0]} and {files[1]} both hold a rule of this name - rename "
+                f"or remove one of them, then summon again"
+            )
+        return (
+            f"{', '.join(files[:-1])} and {files[-1]} all hold a rule of this name "
+            f"- rename or remove all but one of them, then summon again"
+        )
 
     @staticmethod
     def _collision_warning(
@@ -748,7 +917,7 @@ class CorrelationImporter:
             f"but check what it is"
         )
 
-    def _check_fromversion(self, value: Any) -> list[str]:
+    def _check_fromversion(self, value: Any, json_syntax: bool = False) -> list[str]:
         """Warn when a rule's fromversion is below the house floor.
 
         Every item spellbook generates declares HOUSE_FROM_VERSION. A rule
@@ -762,23 +931,27 @@ class CorrelationImporter:
         # author did write dotted numbers, and what is shown is not what they
         # typed, so the fix named is the quotes.
         if isinstance(value, (int, float)) and not isinstance(value, bool):
+            quoted = f'"fromversion": "{floor}"' if json_syntax else f"fromversion: '{floor}'"
             return [
                 f"fromversion is the number {value}, not a string, so it "
-                f"cannot be compared with the house floor and is written as "
-                f"that number - quote it, as in fromversion: '{floor}' "
-                f"(unquoted, 8.10 reads as the number 8.1)"
+                f"cannot be compared with {floor} and is written as that "
+                f"number - quote it, as in {quoted} (unquoted, 8.10 reads as "
+                f"the number 8.1)"
             ]
         if not isinstance(value, str) or not _DOTTED_VERSION.fullmatch(value):
+            # As the author wrote it: true, not Python's True.
+            shown = str(value).lower() if isinstance(value, bool) else repr(value)
             return [
-                f"fromversion {value!r} is not a version such as {floor}, so "
-                f"it cannot be compared with the house floor - write it as "
+                f"fromversion {shown} is not a version such as {floor}, so "
+                f"it cannot be compared with the version spellbook gives the "
+                f"items it generates - write it as "
                 f"dotted numbers"
             ]
         length = max(value.count("."), floor.count(".")) + 1
         if _version_key(value, length) < _version_key(floor, length):
             return [
-                f"fromversion {value} is below {floor}, the house floor every "
-                f"item spellbook generates declares: it is kept, but it offers "
+                f"fromversion {value} is below {floor}, the version spellbook "
+                f"gives the items it generates: it is kept, but it offers "
                 f"this rule to tenants older than {floor} - raise it unless "
                 f"that is meant"
             ]
@@ -800,37 +973,53 @@ class CorrelationImporter:
             first_line = self._to_yaml({key: value}).split("\n", 1)[0]
             if re.search(r"\|[0-9+-]*$", first_line):
                 continue
-            reason = "holds a character a block cannot"
+            reason, advice = "it holds a character a block cannot", ""
+            spaces = "; remove trailing spaces and tabs to keep it readable as a block"
             for number, line in enumerate(value.split("\n"), 1):
                 if "\t" in line:
-                    reason = f"line {number} holds a tab"
+                    reason, advice = f"line {number} holds a tab", spaces
                     break
                 if line != line.rstrip(" "):
-                    reason = f"line {number} ends in a space"
+                    reason, advice = f"line {number} ends in a space", spaces
+                    break
+                if any(_is_control(ch) for ch in line):
+                    # The spaces-and-tabs advice did not fit this cause.
+                    reason = f"line {number} holds a control character"
+                    advice = f"; remove it to keep {key} readable as a block"
                     break
             warnings.append(
                 f"{key} is written as one quoted line, not a | block, because "
-                f"{reason} - the text is kept as given; remove trailing spaces "
-                f"and tabs to keep it readable as a block"
+                f"{reason} - the text is kept as given{advice}"
             )
         return warnings
 
-    def _check_control_characters(self, rule: dict) -> list[str]:
-        """Check which fields contain control characters.
+    def _check_control_characters(self, value: Any, path: str = "") -> list[tuple[str, str]]:
+        """Find the values holding a control character, nested ones included.
+
+        Only top-level strings and C0 controls were looked at, so a BEL in
+        alert_fields.agent_hostname, DEL (0x7F) and C1 controls (0x9B) were
+        written with no warning.
 
         Args:
-            rule: Rule dictionary.
+            value: The rule, or a value inside it.
+            path: Where `value` is in the rule, as alert_fields.agent_hostname.
 
         Returns:
-            List of field names containing control characters.
+            (path, the escape the first control character is written as) for
+            each value holding one.
         """
+        if isinstance(value, str):
+            first = next((ch for ch in value if _is_control(ch)), None)
+            return [(path, _yaml_escape(first))] if first is not None else []
         affected = []
-        for key, value in rule.items():
-            if isinstance(value, str):
-                for ch in value:
-                    if ord(ch) < 32 and ch not in ('\n', '\r', '\t'):
-                        affected.append(key)
-                        break
+        if isinstance(value, dict):
+            for key, item in value.items():
+                affected += self._check_control_characters(
+                    item, f"{path}.{key}" if path else str(key)
+                )
+        elif isinstance(value, list):
+            for position, item in enumerate(value):
+                affected += self._check_control_characters(item, f"{path}[{position}]")
         return affected
 
     def _clean_rule(self, rule: dict) -> dict:

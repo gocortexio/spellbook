@@ -24,6 +24,9 @@ from typing import Any
 
 import yaml
 
+from . import HOUSE_FROM_VERSION
+from .rule_importer import symlink_refusal
+
 
 BUILTIN_TEMPLATES_DIR = Path(__file__).parent / "templates"
 TOKEN_PATTERN = re.compile(r"%%([A-Z_][A-Z0-9_]*)%%")
@@ -52,6 +55,12 @@ CONTENT_TYPE_DIRS = {
     "Classifiers",
 }
 
+# Said when a template has none of CONTENT_TYPE_DIRS, so it generates nothing.
+NO_CONTENT_FOLDER = (
+    "Template '{name}' has no content folder (Playbooks, CorrelationRules, "
+    "ParsingRules, ModelingRules and the like), so it generates nothing"
+)
+
 XQL_EXTENSION = ".xql"
 
 # Content types that demisto-sdk only recognises when the output filename
@@ -62,6 +71,16 @@ XQL_EXTENSION = ".xql"
 # types we currently ship (Playbooks, Triggers, ModelingRules, etc.) use
 # permissive regexes and need no prefix here.
 CONTENT_TYPE_FILENAME_PREFIXES = {"Jobs": "job-"}
+
+
+def _below_house_floor(value: Any) -> bool:
+    """A dotted fromversion lower than HOUSE_FROM_VERSION; 8.4 compares as 8.4.0."""
+    if not isinstance(value, str) or not re.fullmatch(r"\d+(?:\.\d+)*", value):
+        return False
+    ours = [int(part) for part in value.split(".")]
+    floor = [int(part) for part in HOUSE_FROM_VERSION.split(".")]
+    length = max(len(ours), len(floor))
+    return ours + [0] * (length - len(ours)) < floor + [0] * (length - len(floor))
 
 
 def _format_encoding_error(
@@ -137,10 +156,15 @@ class TemplateRenderer:
         Only the %% sigil is scanned; @@ auto-tokens are excluded
         structurally. Tokens derived from .xql filenames are internal
         and excluded from the returned list.
+
+        Folder and file names are scanned as well as contents: a token used
+        only in a folder name was neither asked for nor refused, and left a
+        folder literally named %%PART%%.
         """
         tokens = set()
         xql_tokens = self._discover_xql_tokens()
         for path in self._iter_template_files():
+            tokens.update(TOKEN_PATTERN.findall(str(path.relative_to(self.template_dir))))
             try:
                 content = path.read_text(encoding="utf-8")
             except UnicodeDecodeError:
@@ -207,46 +231,61 @@ class TemplateRenderer:
         missing += [t for t in self.discover_auto_tokens() if t not in values]
         if missing:
             raise ValueError(
-                f"Missing token(s): {', '.join(missing)}"
+                f"Missing token(s): {', '.join(missing)}. Set "
+                f"{'it' if len(missing) == 1 else 'each'} with --set {missing[0]}=<value>."
             )
 
         content_types = self.discover_content_types()
         if not content_types:
-            raise ValueError(
-                f"Template '{self.template_name}' has no content type subfolders"
-            )
+            raise ValueError(NO_CONTENT_FOLDER.format(name=self.template_name))
+
+        # Every file is rendered and checked before any is written. A run
+        # that failed part-way - a value that broke a JSON file, a symlinked
+        # .pack-ignore - left the files rendered before it written and
+        # unreported.
+        planned = []
+        for content_type in content_types:
+            planned.extend(self._render_content_type(content_type, values, pack_dir))
+        pack_ignore = self._plan_pack_ignore_fragment(values, pack_dir)
 
         results = []
-        for content_type in content_types:
-            type_results = self._render_content_type(
-                content_type, values, pack_dir
-            )
-            results.extend(type_results)
-
-        self._apply_pack_ignore_fragment(values, pack_dir)
+        for plan in planned:
+            plan.pop("output_dir").mkdir(parents=True, exist_ok=True)
+            file_path = plan.pop("file_path")
+            plan["overwritten"] = file_path.exists()
+            file_path.write_text(plan.pop("content"), encoding="utf-8")
+            results.append(plan)
+        if pack_ignore is not None:
+            target, text = pack_ignore
+            target.write_text(text, encoding="utf-8")
 
         return results
 
-    def _apply_pack_ignore_fragment(
+    def _plan_pack_ignore_fragment(
         self, values: dict[str, str], pack_dir: Path
-    ) -> None:
+    ) -> tuple[Path, str] | None:
         """Merge an optional pack-ignore fragment into the pack's .pack-ignore.
 
         If the template root contains a ``pack-ignore.template`` file, its
         contents are token-rendered and appended to the destination pack's
         ``.pack-ignore``. Stanzas that already exist verbatim are skipped so
-        re-running summon stays byte-identical.
+        re-running summon stays byte-identical. Nothing is written here:
+        render writes the text once every file has rendered.
+
+        Returns:
+            (the pack's .pack-ignore, its new text), or None when nothing
+            changes.
         """
         fragment_path = self.template_dir / PACK_IGNORE_TEMPLATE_NAME
         if not fragment_path.exists():
-            return
+            return None
         if fragment_path.is_symlink():
             raise ValueError(
                 f"Template file '{PACK_IGNORE_TEMPLATE_NAME}' is a symlink; "
                 f"refusing to read through it to prevent path escape"
             )
         if not fragment_path.is_file():
-            return
+            return None
 
         try:
             raw = fragment_path.read_text(encoding="utf-8")
@@ -259,14 +298,11 @@ class TemplateRenderer:
 
         rendered = self._replace_tokens(raw, values).strip()
         if not rendered:
-            return
+            return None
 
         target = pack_dir / PACK_IGNORE_FILE
         if target.is_symlink():
-            raise ValueError(
-                f"Pack file '{PACK_IGNORE_FILE}' is a symlink; "
-                f"refusing to read or write through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal(PACK_IGNORE_FILE, "file"))
         resolved_target = target.resolve()
         resolved_pack = pack_dir.resolve()
         try:
@@ -285,14 +321,14 @@ class TemplateRenderer:
                 new_blocks.append(block)
 
         if not new_blocks:
-            return
+            return None
 
         suffix = "\n\n".join(new_blocks) + "\n"
         if existing and not existing.endswith("\n"):
             existing += "\n"
         if existing and not existing.endswith("\n\n"):
             existing += "\n"
-        target.write_text(existing + suffix, encoding="utf-8")
+        return target, existing + suffix
 
     def _render_content_type(
         self,
@@ -361,7 +397,8 @@ class TemplateRenderer:
             rendered_parts = []
             for part in rel_parent.parts:
                 rendered = self._replace_tokens(part, values)
-                self._validate_path_segment(rendered, context=f"token-expanded directory '{part}'")
+                self._refuse_leftover_tokens(rendered)
+                self._check_rendered_name(part, rendered, values, "folder")
                 rendered_parts.append(rendered)
             rendered_subdir = Path(*rendered_parts) if rendered_parts else Path()
 
@@ -386,7 +423,12 @@ class TemplateRenderer:
         xql_snippets: dict[str, str],
         rendered_subdir: Path = Path(),
     ) -> dict:
-        """Render a single template file and write to the pack."""
+        """Render a single template file for the pack, without writing it.
+
+        Returns:
+            The result render reports, with the file's path, folder and
+            content for render to write once every file has rendered.
+        """
         try:
             raw_content = template_file.read_text(encoding="utf-8")
         except UnicodeDecodeError as e:
@@ -396,6 +438,7 @@ class TemplateRenderer:
                 )
             ) from None
 
+        data = None
         if template_file.suffix in (".yml", ".yaml"):
             data = yaml.safe_load(raw_content)
             self._replace_tokens_in_dict(data, values)
@@ -416,6 +459,18 @@ class TemplateRenderer:
             try:
                 data = json.loads(output_content)
             except json.JSONDecodeError as e:
+                # Blame the value that broke the JSON, not the template file.
+                breaking = [
+                    token for token in dict.fromkeys(TOKEN_PATTERN.findall(raw_content))
+                    if token in values
+                    and json.dumps(values[token], ensure_ascii=False)[1:-1] != values[token]
+                ]
+                if breaking:
+                    raise ValueError("; ".join(
+                        f"{token} = {values[token]} cannot be used: it is placed in "
+                        f"a JSON string, where it would need escaping"
+                        for token in breaking
+                    )) from None
                 raise ValueError(
                     f"File '{template_file.name}' in "
                     f"'{self.template_name}/{content_type}' is not valid JSON: {e}"
@@ -431,17 +486,79 @@ class TemplateRenderer:
             filename = self._replace_tokens(template_file.name, values)
             name = template_file.stem
 
+        # The built-in templates declared 6.8.0 and 8.3.0, below the floor
+        # summon correlation warns about, and a user's own template, or one
+        # copied into an instance before they were raised, still may.
+        warnings = []
+        declared = (
+            data.get("fromversion", data.get("fromVersion")) if isinstance(data, dict) else None
+        )
+        if _below_house_floor(declared):
+            warnings.append(
+                f"fromversion {declared} is below {HOUSE_FROM_VERSION}, the version "
+                f"spellbook gives the items it generates: it is kept, but it offers "
+                f"this item to tenants older than {HOUSE_FROM_VERSION} - raise it in "
+                f"the template unless that is meant"
+            )
+
+        # A modelling rule at the fromversion of another already in the pack
+        # cannot activate beside it, and validate fails the pack on it
+        # (modeling_rules_collide); summon datamodel warns at this step, and
+        # this step said nothing.
+        if (
+            content_type == "ModelingRules"
+            and template_file.suffix in (".yml", ".yaml")
+            and isinstance(declared, (str, int, float))
+            and rendered_subdir.parts
+        ):
+            from .modeling_importer import ModelingRuleImporter
+
+            for sibling in ModelingRuleImporter(pack_dir.parent).find_activation_collisions(
+                pack_dir / "ModelingRules", rendered_subdir.parts[0], str(declared)
+            ):
+                warnings.append(
+                    f"the pack already has {sibling} at fromversion {declared}: two "
+                    f"modelling rule directories at the same fromversion cannot "
+                    f"both activate, so one models nothing, and validate fails the "
+                    f"pack on it - merge the [MODEL: dataset=...] blocks into one "
+                    f"rule, or give one rule a distinct fromversion"
+                )
+
         prefix = CONTENT_TYPE_FILENAME_PREFIXES.get(content_type)
         if prefix and not filename.startswith(prefix):
             filename = prefix + filename
 
-        self._validate_path_segment(filename, context=f"rendered filename '{filename}'")
+        # A correlation rule file is named <Pack>_..., as summon correlation
+        # names it and validate's xsiam_filename_pack_prefix check wants. The
+        # pack folder's own name is used, whatever case it was typed in.
+        if content_type == "CorrelationRules" and template_file.suffix in (".yml", ".yaml"):
+            from .content_importer import CorrelationImporter
+
+            pack = CorrelationImporter._as_on_disk(pack_dir).name
+            if not filename.startswith(f"{pack}_"):
+                filename = f"{pack}_{filename}"
+
+        self._refuse_leftover_tokens(filename)
+        self._check_rendered_name(template_file.name, filename, values, "file")
 
         output_dir = pack_dir / content_type / rendered_subdir
 
         self._assert_no_symlink_in_output_path(output_dir, pack_dir)
 
-        output_dir.mkdir(parents=True, exist_ok=True)
+        if (
+            content_type == "CorrelationRules"
+            and template_file.suffix in (".yml", ".yaml")
+            and isinstance(data, dict)
+        ):
+            held = self._file_holding_rule(output_dir, data, filename)
+            if held is not None:
+                holder, what = held
+                note = f"updated in place, as it holds {what}"
+                if not holder.startswith(f"{pack}_"):
+                    note += f" - rename it {filename} to give it the pack prefix"
+                warnings.append(note)
+                filename = holder
+
         file_path = output_dir / filename
 
         resolved_file = file_path.resolve()
@@ -454,9 +571,6 @@ class TemplateRenderer:
                 f"'{pack_dir}'; refusing to write"
             )
 
-        overwritten = file_path.exists()
-        file_path.write_text(output_content, encoding="utf-8")
-
         display_filename = (
             str(rendered_subdir / filename)
             if str(rendered_subdir) not in ("", ".")
@@ -468,8 +582,91 @@ class TemplateRenderer:
             "name": name,
             "filename": display_filename,
             "path": str(file_path),
-            "overwritten": overwritten,
+            "file_path": file_path,
+            "output_dir": output_dir,
+            "content": output_content,
+            "warnings": warnings,
         }
+
+    @staticmethod
+    def _file_holding_rule(
+        folder: Path, rule: dict, filename: str
+    ) -> tuple[str, str] | None:
+        """The other file in the folder that already holds this correlation rule.
+
+        Rule files gained the pack prefix, so a pack generated before then
+        holds the rule as Rule.yml, and a re-run wrote MyPack_Rule.yml beside
+        it: two files with one global_rule_id, which the tenant installs
+        twice. As summon correlation does, the one file holding the rule's
+        global_rule_id - or, for a rule without one, its name - is updated in
+        place instead, whatever it is called.
+
+        Returns:
+            (that file's name, what it holds), or None to write `filename`.
+        """
+        from .content_importer import CorrelationImporter
+
+        if not folder.is_dir():
+            return None
+        importer = CorrelationImporter(folder.parent)
+        rule_id = rule.get("global_rule_id")
+        if importer._is_valid_rule_id(rule_id):
+            key, value, what = "id", rule_id, "this rule's global_rule_id"
+        elif isinstance(rule.get("name"), str):
+            key, value, what = "name", rule["name"], "a rule of this name"
+        else:
+            return None
+        holders = [
+            entry["filename"] for entry in importer._existing_rules(folder).values()
+            if entry[key] == value
+        ]
+        if len(holders) == 1 and holders[0] != filename:
+            return holders[0], what
+        return None
+
+    def _refuse_leftover_tokens(self, name: str) -> None:
+        """Refuse a folder or file name still holding a %%TOKEN%% after rendering."""
+        leftover = list(dict.fromkeys(TOKEN_PATTERN.findall(name)))
+        if leftover:
+            raise ValueError(
+                f"Missing token(s): {', '.join(leftover)}. Set "
+                f"{'it' if len(leftover) == 1 else 'each'} with --set {leftover[0]}=<value>."
+            )
+
+    def _check_rendered_name(
+        self, template_name: str, rendered: str, values: dict[str, str], kind: str
+    ) -> None:
+        """Validate a rendered folder or file name, naming the token at fault.
+
+        _validate_path_segment's own message spoke of "token expansion" and
+        "segment"; the user needs to know which --set value to change.
+        """
+        try:
+            self._validate_path_segment(rendered, context=f"token-expanded {kind} '{template_name}'")
+        except ValueError:
+            tokens = [
+                token for token in dict.fromkeys(
+                    TOKEN_PATTERN.findall(template_name) + AUTO_TOKEN_PATTERN.findall(template_name)
+                )
+                if token in values
+            ]
+            separator = next((sep for sep in ("/", "\\") if sep in rendered), None)
+            if separator is not None:
+                at_fault = [token for token in tokens if separator in values[token]]
+                reason = (
+                    f"it names the {kind} {rendered}, and a {kind} name cannot "
+                    f"hold {separator}"
+                )
+            elif not rendered:
+                at_fault, reason = tokens, f"it leaves a {kind} name empty"
+            else:
+                at_fault, reason = tokens, f"it makes the {kind} name {rendered}"
+            if not at_fault:
+                raise
+            shown = {token: values[token] or "''" for token in at_fault}
+            raise ValueError("; ".join(
+                f"{token} = {shown[token]} cannot be used: {reason}" for token in at_fault
+            )) from None
 
     def _validate_path_segment(self, segment: str, context: str = "") -> None:
         """Raise ValueError if a token-expanded path segment is unsafe.
@@ -514,10 +711,7 @@ class TemplateRenderer:
         for part in rel.parts:
             current = current / part
             if current.is_symlink():
-                raise ValueError(
-                    f"Output path component '{current}' is a symlink; "
-                    f"refusing to write through it to prevent path escape"
-                )
+                raise ValueError(symlink_refusal(str(current.relative_to(root))))
 
     def _replace_tokens(self, text: str, values: dict[str, str]) -> str:
         """Replace %%TOKEN%% and @@TOKEN@@ placeholders in a string.

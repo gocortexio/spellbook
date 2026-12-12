@@ -12,6 +12,8 @@ from pathlib import Path
 
 import yaml
 
+from .sdk_console import display_path
+
 
 class InstanceManager:
     """Manages user content instances."""
@@ -52,12 +54,23 @@ class InstanceManager:
             instance_path.relative_to(self.base_path.resolve())
         except ValueError:
             raise ValueError(
-                f"Instance name '{name}' resolves outside the base directory"
+                f"Instance name '{name}' leaves the current directory: give a "
+                f"folder name inside it, such as my-content"
+            )
+
+        # init always makes a new folder, so "." - the current directory -
+        # is no name for one; it used to be told an instance existed there.
+        if instance_path == self.base_path.resolve():
+            shown = name or "''"
+            raise ValueError(
+                f"init {shown} is not supported: init makes a new folder, so "
+                f"give it a name, such as my-content"
             )
 
         if instance_path.exists():
             raise FileExistsError(
-                f"Instance '{name}' already exists at {instance_path}"
+                f"{display_path(instance_path)} already exists: init makes a new folder, so "
+                f"give a name that is not taken"
             )
 
         instance_path.mkdir(parents=True)
@@ -342,8 +355,7 @@ create_release:
             },
             "exclude_packs": [],
             "validation": {
-                "enabled": True,
-                "allow_warnings": True
+                "enabled": True
             },
             "packaging": {
                 "create_zip": True
@@ -465,12 +477,12 @@ Build packs locally using Docker. The built zip files appear in the `artifacts/`
 
 ```bash
 # Build all packs (run from this directory)
-docker run --rm -v $(pwd):/content \\
-  ghcr.io/gocortexio/spellbook:latest build --all
+docker run --rm -v "$PWD":/content \\
+  ghcr.io/gocortexio/spellbook build --all
 
 # Build a specific pack
-docker run --rm -v $(pwd):/content \\
-  ghcr.io/gocortexio/spellbook:latest build SamplePack
+docker run --rm -v "$PWD":/content \\
+  ghcr.io/gocortexio/spellbook build SamplePack
 
 # The zip files are created in artifacts/
 ls artifacts/
@@ -483,20 +495,20 @@ shown above.
 ## Creating a New Pack
 
 ```bash
-docker run --rm -v $(pwd):/content \\
-  ghcr.io/gocortexio/spellbook:latest create MyNewPack --description "My new pack"
+docker run --rm -v "$PWD":/content \\
+  ghcr.io/gocortexio/spellbook create MyNewPack --description "My new pack"
 ```
 
 ## Validating Packs
 
 ```bash
 # Validate all packs
-docker run --rm -v $(pwd):/content \\
-  ghcr.io/gocortexio/spellbook:latest validate-all
+docker run --rm -v "$PWD":/content \\
+  ghcr.io/gocortexio/spellbook validate-all
 
 # Validate a specific pack
-docker run --rm -v $(pwd):/content \\
-  ghcr.io/gocortexio/spellbook:latest validate SamplePack
+docker run --rm -v "$PWD":/content \\
+  ghcr.io/gocortexio/spellbook validate SamplePack
 ```
 {ci_section}
 ## Uploading to Cortex Platform
@@ -509,12 +521,12 @@ export DEMISTO_BASE_URL="https://your-instance.xdr.paloaltonetworks.com"
 export DEMISTO_API_KEY="your-api-key"
 export XSIAM_AUTH_ID="your-auth-id"
 
-docker run --rm -v $(pwd):/content \\
+docker run --rm -v "$PWD":/content \\
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \\
   -e DEMISTO_BASE_URL \\
   -e DEMISTO_API_KEY \\
   -e XSIAM_AUTH_ID \\
-  ghcr.io/gocortexio/spellbook:latest upload Packs/SamplePack --platform
+  ghcr.io/gocortexio/spellbook upload Packs/SamplePack --platform
 ```
 
 ## References
@@ -539,7 +551,10 @@ docker run --rm -v $(pwd):/content \\
             "author": author or "Your Organisation",
             "url": "",
             "email": "",
-            "categories": [],
+            # Example content, so it is given the category its parsing,
+            # modelling and correlation rules belong in: with none, the
+            # instance README's own "validate SamplePack" failed.
+            "categories": ["Analytics & SIEM"],
             "tags": [],
             "useCases": [],
             "keywords": [],
@@ -553,6 +568,13 @@ docker run --rm -v $(pwd):/content \\
         )
 
         template.create_xsiam_content(pack_path, "SamplePack")
+
+        # A .gitkeep only holds an otherwise empty folder, and validate's
+        # gitkeep_present says to delete it once the folder has content, so
+        # the folders the sample fills do not keep theirs.
+        for gitkeep in pack_path.glob("*/.gitkeep"):
+            if any(entry.name != ".gitkeep" for entry in gitkeep.parent.iterdir()):
+                gitkeep.unlink()
 
     def _create_templates_directory(self, instance_path: Path) -> None:
         """Copy built-in templates to the instance templates directory."""

@@ -24,6 +24,7 @@ the pack itself, so the user's content is never left carrying the scaffolding
 or a __pycache__ directory.
 """
 
+import difflib
 import os
 import re
 import shutil
@@ -78,10 +79,45 @@ PYTEST_INTERRUPTED = 2
 PYTEST_INTERNAL_ERROR = 3
 
 MISSING_MODULE_PATTERN = re.compile(r"ModuleNotFoundError: No module named '([^']+)'")
+# Code of the pack's own that does not compile: pytest prints the file and
+# line, then `E   SyntaxError: ...` (IndentationError and TabError alike).
+COMPILE_ERROR_PATTERN = re.compile(
+    r'File "(?P<file>[^"]+)", line (?P<line>\d+)(?:(?!File ")[\s\S])*?'
+    r"^E\s+(?P<kind>SyntaxError|IndentationError|TabError): (?P<what>.+)$",
+    re.M,
+)
+# A name the pack's own module does not define.
+CANNOT_IMPORT_PATTERN = re.compile(r"ImportError: cannot import name '([^']+)' from '([^']+)'")
+
+# pytest's short summary line for a failed test, a failure section's header,
+# and a frame's location line in that section. The test's own frame is
+# `<file>:<line>: ` with nothing after it when the failure is deeper.
+FAILED_TEST_PATTERN = re.compile(r"^FAILED ([^:\s]+)::(\S+)(?: - (.*))?$", re.M)
+FAILURE_SECTION_PATTERN = re.compile(r"^_{3,} (\S.*?) _{3,}$")
+FAILURE_LOCATION_PATTERN = re.compile(r"^([^\s:]+\.py):(\d+):(?:\s|$)")
+
+# A test that asks for a fixture nothing provides errors at setup, and pytest
+# exits 1, as for a failing test. It never ran, so it is reported as not run.
+MISSING_FIXTURE_PATTERN = re.compile(r"fixture '([^']+)' not found")
+TESTS_FAILED_PATTERN = re.compile(r"\b\d+ failed\b")
+
+# Fixtures from pytest plugins the content pipeline installs, and the
+# package each comes from, so a missing one is named as a sandbox gap.
+PLUGIN_FIXTURES = {
+    "requests_mock": "requests-mock",
+    "mocker": "pytest-mock",
+    "freezer": "pytest-freezegun",
+}
 
 # A pack's suite should be quick. The cap stops a hanging test from wedging
 # validation with no output.
 TEST_TIMEOUT_SECONDS = 600
+
+# pytest-freezegun, installed with the image's test dependencies, calls
+# distutils' LooseVersion on every run, and pytest printed the resulting
+# DeprecationWarning in the middle of every failing pack's own output. It is
+# the plugin's, not the pack's, so only it is silenced.
+PYTEST_WARNING_FILTERS = ("-W", "ignore::DeprecationWarning:pytest_freezegun")
 
 
 def find_testable_packages(pack_path: Path) -> list[Path]:
@@ -115,32 +151,48 @@ def _stage_sandbox(package: Path, sandbox: Path) -> None:
             stub.write_text(GENERATED_STUB_BODY, encoding="utf-8")
 
 
-def run_pack_tests(pack_path: Path, issues: list | None = None) -> bool:
+def run_pack_tests(pack_path: Path, issues: list | None = None, skip=()) -> bool:
     """Run unit tests for every testable package in the pack.
 
     Packs with no unit tests pass immediately, which is the common case for
-    XSIAM content. Missing scaffolding is reported and skipped rather than
-    failing, matching how a missing demisto-sdk or ruff is handled.
+    XSIAM content. Missing scaffolding or a missing pytest fails the stage,
+    as a missing demisto-sdk or ruff does: a missing gate is not a clean
+    pack. Both were a [WARN] and a pass.
 
     Args:
         pack_path: Path to the pack directory.
         issues: When given, each failure is appended to it as a finding, so a
             caller emitting JSON can carry it rather than leave only prose.
+        skip: Package directories not to run, whose code does not parse:
+            pytest would only report that syntax error again.
 
     Returns:
         True if every package passed (or there was nothing to run).
     """
-    packages = find_testable_packages(pack_path)
+    packages = [p for p in find_testable_packages(pack_path) if p not in skip]
     if not packages:
         return True
 
     missing = [name for name in SCAFFOLDING if not (PYTEST_ENV_DIR / name).exists()]
     if missing:
-        click.echo(
-            f"[WARN] pytest scaffolding missing ({', '.join(missing)}), "
-            f"skipping unit tests"
-        )
-        return True
+        _report(ValidationIssue(
+            rule_name="unit_tests_not_run",
+            severity="error",
+            file_path=pack_path.name,
+            message=(
+                f"spellbook's pytest scaffolding is missing ({', '.join(missing)}), "
+                f"so the pack's unit tests did not run"
+            ),
+            consequence=(
+                "a missing gate is not a clean pack, so this is a failure "
+                "rather than a pass"
+            ),
+            remediation=(
+                "the files belong in spellbook/assets/pytest_env: reinstall "
+                "spellbook from a complete checkout, or use the Docker image"
+            ),
+        ), issues)
+        return False
 
     passed = True
     for package in packages:
@@ -149,16 +201,113 @@ def run_pack_tests(pack_path: Path, issues: list | None = None) -> bool:
     return passed
 
 
-def _harness_failure_reason(output: str) -> str:
-    """Name the missing dependency behind a collection failure, if identifiable.
+def _collection_failure(output: str, package: Path) -> tuple[str, str]:
+    """Say why pytest ran no test, and whose fix it is.
 
-    A bare "could not run" sends the reader looking at their own tests. Naming
-    the module points at the harness, which is where the fix belongs.
+    Every collection error used to be called a missing harness dependency
+    for spellbook to fix, a syntax error in the pack's own code included.
+    Only a module the sandbox lacks can be spellbook's gap, and only when it
+    is a third-party package the integration's docker image would provide:
+    the pack's own code that does not compile, a name its module does not
+    define, and an import of a module named like one of its own files are
+    the pack's to fix.
+
+    Returns:
+        (what to add to the message, the remediation).
     """
-    match = MISSING_MODULE_PATTERN.search(output)
-    if match:
-        return f" (harness dependency missing: {match.group(1)})"
-    return ""
+    compiled = COMPILE_ERROR_PATTERN.search(output)
+    if compiled:
+        name = Path(compiled.group("file")).name
+        line = compiled.group("line")
+        kind = compiled.group("kind")
+        return (
+            f" ({name} does not compile: {kind} at line {line})",
+            f"fix the {kind} in {name} at line {line}; it is in the pack's "
+            f"own code, not in spellbook's sandbox",
+        )
+    cannot = CANNOT_IMPORT_PATTERN.search(output)
+    if cannot and (package / f"{cannot.group(2)}.py").is_file():
+        name, module = cannot.groups()
+        return (
+            f" ({module}.py defines no {name})",
+            f"fix the import of {name}, or define it in {module}.py; it is "
+            f"in the pack's own code",
+        )
+    missing = MISSING_MODULE_PATTERN.search(output)
+    if missing:
+        module = missing.group(1)
+        top = module.split(".")[0]
+        own = sorted(path.stem for path in package.glob("*.py"))
+        close = [
+            stem for stem in own
+            if stem.lower() == top.lower()
+        ] or difflib.get_close_matches(top, own, n=1, cutoff=0.8)
+        if close:
+            return (
+                f" (no module named {module}; {package.name} has {close[0]}.py)",
+                f"correct the import to {close[0]}, the module beside it; an "
+                f"import is case-sensitive",
+            )
+        return (
+            f" (module {module} is not installed in spellbook's test sandbox)",
+            f"if {module} is a third-party package the integration's docker "
+            f"image provides, the sandbox lacks it: report it to spellbook "
+            f"rather than edit the tests around it. If the name is misspelt, "
+            f"or it is meant to be a module of the pack's own, fix the import",
+        )
+    return (
+        "",
+        "pytest's output above names the collection error; when it is in "
+        "the pack's code or tests, fix it there",
+    )
+
+
+def _failed_tests(
+    output: str, pack_path: Path, package: Path, stage: ValidationIssue,
+) -> list[ValidationIssue]:
+    """Return one finding per test pytest's short summary lists as FAILED.
+
+    The location is the deepest frame in that test's section of the failure
+    report that is in the package's own files, where the test stopped in
+    the pack's code or tests. The last frame of all could be in the standard
+    library or in CommonServerPython, which the sandbox copies in, and was
+    reported as though it were a file of the pack's.
+    """
+    def own(file_name: str) -> bool:
+        path = Path(file_name)
+        return (
+            not path.is_absolute()
+            and ".." not in path.parts
+            and path.as_posix() not in SCAFFOLDING
+            and (package / path).is_file()
+        )
+
+    stopped: dict[str, tuple[str, int]] = {}
+    test = None
+    for line in output.splitlines():
+        header = FAILURE_SECTION_PATTERN.match(line)
+        if header:
+            test = header.group(1)
+            continue
+        where = FAILURE_LOCATION_PATTERN.match(line)
+        if where and test and own(where.group(1)):
+            stopped[test] = (where.group(1), int(where.group(2)))
+    where_from = package.relative_to(pack_path).as_posix()
+    findings = []
+    for failed in FAILED_TEST_PATTERN.finditer(output):
+        file_name, test_name, said = failed.group(1), failed.group(2), failed.group(3)
+        # A section header writes a test class's method as Class.method.
+        file_name, line = stopped.get(test_name.replace("::", "."), (file_name, None))
+        findings.append(ValidationIssue(
+            rule_name=stage.rule_name,
+            severity="error",
+            file_path=f"{pack_path.name}/{where_from}/{file_name}",
+            line_number=line,
+            message=f"{test_name} failed" + (f": {said}" if said else ""),
+            consequence=stage.consequence,
+            remediation="fix the code, or the test if it is the test that is wrong",
+        ))
+    return findings
 
 
 def _report(issue: ValidationIssue, issues: list | None) -> None:
@@ -167,6 +316,39 @@ def _report(issue: ValidationIssue, issues: list | None) -> None:
         click.echo(line)
     if issues is not None:
         issues.append(issue)
+
+
+def _missing_fixture_issue(pack_path: Path, package: Path, missing: list[str]) -> ValidationIssue:
+    """unit_tests_not_run for tests that asked for fixtures nothing provides.
+
+    It was unit_tests_failed, "fix the code, or the test", for a test using
+    requests_mock - common in demisto/content - when it was the sandbox that
+    lacked requests-mock.
+    """
+    named = ", ".join(
+        f"{name} (from {PLUGIN_FIXTURES[name]})" if name in PLUGIN_FIXTURES else name
+        for name in missing
+    )
+    noun = "fixture" if len(missing) == 1 else "fixtures"
+    return ValidationIssue(
+        rule_name="unit_tests_not_run",
+        severity="error",
+        file_path=pack_path.name,
+        message=(
+            f"unit tests could NOT RUN for {package.name}: the sandbox has no "
+            f"pytest {noun} {named}"
+        ),
+        consequence=(
+            "the tests that ask for it stopped at setup without running, so "
+            "they are unverified rather than failed"
+        ),
+        remediation=(
+            "a fixture from a pytest plugin the content pipeline installs is a "
+            "gap in spellbook's sandbox, so report it rather than edit the "
+            "test; any other name is the test's to fix - misspelt, or a "
+            "fixture its conftest.py should define"
+        ),
+    )
 
 
 def _run_package_tests(pack_path: Path, package: Path, issues: list | None = None) -> bool:
@@ -184,7 +366,8 @@ def _run_package_tests(pack_path: Path, package: Path, issues: list | None = Non
 
         try:
             result = subprocess.run(
-                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "."],
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                 *PYTEST_WARNING_FILTERS, "."],
                 cwd=str(sandbox),
                 env=env,
                 capture_output=True,
@@ -212,49 +395,74 @@ def _run_package_tests(pack_path: Path, package: Path, issues: list | None = Non
             ), issues)
             return False
         except FileNotFoundError:
-            click.echo("[WARN] pytest not found, skipping unit tests")
-            return True
+            result = None
+        # `python -m pytest` without pytest exits 1, which read as the pack's
+        # tests failing; only a missing interpreter raised.
+        if result is None or (
+            result.returncode != 0 and "No module named pytest" in (result.stderr or "")
+        ):
+            _report(ValidationIssue(
+                rule_name="unit_tests_not_run",
+                severity="error",
+                file_path=pack_path.name,
+                message="pytest not found, so the pack's unit tests did not run",
+                consequence=(
+                    "a missing gate is not a clean pack, so this is a failure "
+                    "rather than a pass"
+                ),
+                remediation=(
+                    "install it with pip install pytest pytest-mock, or use "
+                    "the Docker image, which bundles both"
+                ),
+            ), issues)
+            return False
 
         if result.returncode == 0:
             return True
 
+        # pytest names files by their sandbox path, a temporary directory
+        # the reader never sees; shown as the package's own path instead.
+        shown_as = str(package.relative_to(pack_path.parent.parent))
+
+        def shown(text: str) -> str:
+            return text.replace(str(sandbox.resolve()), shown_as).replace(str(sandbox), shown_as)
+
         if result.stdout:
-            click.echo(result.stdout, nl=False)
+            click.echo(shown(result.stdout), nl=False)
         if result.stderr:
-            click.echo(result.stderr, nl=False)
+            click.echo(shown(result.stderr), nl=False)
 
         if result.returncode in (PYTEST_INTERRUPTED, PYTEST_INTERNAL_ERROR):
-            reason = _harness_failure_reason(result.stdout + result.stderr)
+            reason, remediation = _collection_failure(
+                result.stdout + result.stderr, package
+            )
             _report(ValidationIssue(
                 rule_name="unit_tests_not_run",
                 severity="error",
                 file_path=pack_path.name,
                 message=(
                     f"unit tests could NOT RUN for {package.name}{reason} - "
-                    f"the harness failed before executing any test, so this "
-                    f"says nothing about the pack's tests"
+                    f"pytest stopped before running any test, so this says "
+                    f"nothing about whether they pass"
                 ),
                 consequence=(
                     "no test ran, so the pack's tests are unverified rather "
                     "than failed"
                 ),
-                remediation=(
-                    "the pytest output above names the import or collection "
-                    "error; a missing harness dependency is a gap in "
-                    "spellbook's sandbox rather than in the pack, so report it "
-                    "instead of editing the tests around it"
-                ),
+                remediation=remediation,
             ), issues)
+            return False
+
+        missing = sorted(set(MISSING_FIXTURE_PATTERN.findall(result.stdout + result.stderr)))
+        if missing and not TESTS_FAILED_PATTERN.search(result.stdout):
+            _report(_missing_fixture_issue(pack_path, package, missing), issues)
             return False
 
         _report(ValidationIssue(
             rule_name="unit_tests_failed",
             severity="error",
             file_path=pack_path.name,
-            message=(
-                f"unit tests failed for {package.name} "
-                f"(the official content pipeline runs these same tests)"
-            ),
+            message=f"unit tests failed for {package.name}",
             consequence=(
                 "the official content pipeline runs these same tests and fails "
                 "the submission"
@@ -265,6 +473,11 @@ def _run_package_tests(pack_path: Path, package: Path, issues: list | None = Non
                 "is wrong"
             ),
         ), issues)
+        # For --json, one finding per failed test, with its file and line.
+        if issues and issues[-1].rule_name == "unit_tests_failed":
+            itemised = _failed_tests(result.stdout, pack_path, package, issues[-1])
+            if itemised:
+                issues[-1:] = itemised
         return False
     finally:
         shutil.rmtree(workdir, ignore_errors=True)

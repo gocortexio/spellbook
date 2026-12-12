@@ -38,6 +38,13 @@ UNMAPPABLE_XDM_FIELDS = frozenset({
     "xdm.target.user.group",
 })
 
+# What to map instead, for the fields that have a home in the event model.
+# summon datamodel names it beside "remove the assignment", since removing it
+# alone would drop the value the rule meant to map.
+UNMAPPABLE_FIELD_ALTERNATIVES = {
+    "xdm.target.user.group": "put a group's name in xdm.target.user.groups instead",
+}
+
 _STRING_LITERAL_PATTERN = re.compile(r'"(?:[^"\\\n]|\\.)*"')
 _COMMENT_PATTERN = re.compile(r"//.*")
 

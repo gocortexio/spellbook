@@ -7,7 +7,7 @@ A Python-based toolset for building, validating, and packaging
 Cortex Platform content packs.
 """
 
-__version__ = "1.25.11"
+__version__ = "1.27.0"
 __author__ = "GoCortexIO - Simon Sigre"
 
 # The single fromversion every generated entity declares, prompt scripts

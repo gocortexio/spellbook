@@ -57,7 +57,7 @@ docker build -t gocortex-spellbook .
 
 # Create a content instance
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook init my-content --author "My Organisation"
 
@@ -69,15 +69,15 @@ git commit -s -m "Initial commit"
 
 # Build all packs
 docker run --rm \
-  -v $(pwd):/content \
+  -v "$PWD":/content \
   -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \
   ghcr.io/gocortexio/spellbook build --all
 ```
 
 `:latest` does not say which build you got. `spellbook --version` reports the
 commit an image was built from, so it can confirm what you are actually
-running: an image published by CI prints `1.25.11 (<commit>)`, while one built
-locally with `docker build` prints `1.25.11 (local build, unstamped)`. Images
+running: an image published by CI prints `1.27.0 (<commit>)`, while one built
+locally with `docker build` prints `1.27.0 (local build, unstamped)`. Images
 published before 1.24.0 predate the build stamp and report a bare version with
 no identifier, so match the image ID to tell those apart. The stamp cannot
 distinguish two local builds from each other: every local build is unstamped.
@@ -85,7 +85,9 @@ distinguish two local builds from each other: every local build is unstamped.
 If no packs are discovered, `build --all` and `validate-all` exit with a
 grepable `[ERROR]` rather than reporting success, so a missing volume mount in
 CI cannot produce a green pipeline and an empty release. SamplePack is excluded
-from discovery; build it directly by name.
+from discovery; build it directly by name. An instance holding only SamplePack,
+as `init` leaves it, gets an `[INFO]` and exit 0 instead, so the CI files
+`init` writes pass until the first pack is created.
 
 ## Commands
 
@@ -119,11 +121,11 @@ Create a new pack. By default `create` scaffolds a placeholder `Author_image.png
 author, or `--no-author-image` to skip the image:
 
 ```bash
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook create MyPack --author "My Organisation"
 
 # skip the placeholder author image
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook create MyPack --no-author-image
 ```
 
@@ -132,19 +134,19 @@ stdin, so pipe a file in (note `-i`) or paste interactively:
 
 ```bash
 # correlation rules from a JSON export
-cat rules.json | docker run -i --rm -v $(pwd):/content \
+cat rules.json | docker run -i --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon correlation MyPack
 
 # a correlation rule authored as YAML (one mapping, a list, or --- documents)
-cat MyRule.yml | docker run -i --rm -v $(pwd):/content \
+cat MyRule.yml | docker run -i --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon correlation MyPack
 
 # a data model (XDM) rule from XIF (must start with [MODEL: dataset="..."])
-cat rule.xif | docker run -i --rm -v $(pwd):/content \
+cat rule.xif | docker run -i --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon datamodel MyPack
 
 # a parsing rule from XIF (must start with [INGEST: ...])
-cat rule.xif | docker run -i --rm -v $(pwd):/content \
+cat rule.xif | docker run -i --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon parsing MyPack
 ```
 
@@ -162,14 +164,15 @@ keeps its name. Only a rule matching neither becomes a new file, named
 underscores), and given a new `global_rule_id` if it has none. Summoning a revised rule, or re-importing an export of one
 already in the pack, therefore never installs a second copy on the tenant; a
 name or id that is ambiguous is refused with an `[ERROR]` rather than guessed. A
-`fromversion` below the house floor (8.4.0) is kept with a `[WARN]`. A rule
+`fromversion` below 8.4.0, the version spellbook gives the items it generates, is kept with a `[WARN]`. A rule
 without one keeps the `fromversion` of the file it updates, or, when it is new,
 is given 8.4.0; either is named in an `[INFO]`.
 
 `summon datamodel` writes the three-file modelling rule package (`.yml`, `.xif`,
 `_schema.json`) into `ModelingRules/`, named after the dataset. Use `--name` to
 override the name or `--minimal-schema` to emit only `_raw_log` instead of
-inferring columns.
+inferring columns (a `[WARN]` names the columns the rule reads that it leaves
+out). `--fromversion X.Y.Z` sets the version the rule declares (default 8.4.0).
 
 Columns are inferred from the fields the rule reads, so `_raw_log` is declared
 only when the rule actually reads it. Most types are written as `string` and the
@@ -185,7 +188,8 @@ To model several datasets, add several `[MODEL: dataset=...]` blocks to one
 directories in a pack declaring the same `fromversion` cannot both activate on
 the tenant: one wins and the rest install and model nothing. `validate` reports
 that as an error and `upload` refuses it; `--fromversion` sets a distinct
-version where the version-variant layout is genuinely wanted.
+version where the version-variant layout is genuinely wanted. `summon datamodel`
+and `summon template` both warn when the rule they write would collide so.
 
 `summon parsing` writes the two-file parsing rule package (`.yml`, `.xif`) into
 `ParsingRules/`, named after the target dataset. Use `--name` to override it.
@@ -195,12 +199,12 @@ prompt text, piped in or read with `--prompt-file`, as UTF-8. `--name` is
 required: it becomes the folder, the file name, the id and the name.
 
 ```bash
-cat prompt.txt | docker run -i --rm -v $(pwd):/content \
+cat prompt.txt | docker run -i --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt \
   --pretty-name "Triage Prompt" --comment "Scores an issue." --tier Flash
 
 # or from a file inside the content directory (no -i needed)
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt \
   --prompt-file prompts/triage.txt
 ```
@@ -240,8 +244,9 @@ and the rest of the pack is unaffected.
 Re-running over a prompt script overwrites the file, with a `[WARN]`. A name
 that would replace anything else is refused before anything is written: a code
 script (a YAML without `isllm: true`, or a folder holding `.py`, `.js` or `.ps1`
-files), or a script folder whose name differs from `--name` only in case, which
-on macOS and Windows is the same folder.
+files), a name another script in `Scripts/` already has as its id (a flat
+`script-<name>.yml` included), or a script folder whose name differs from
+`--name` only in case, which on macOS and Windows is the same folder.
 
 Every importer reads stdin (`summon prompt` unless given `--prompt-file`), so
 `-i` is required - it is what connects your terminal to the container. Without
@@ -258,21 +263,24 @@ as minified JSON, in instead. `summon prompt` takes no paste at all.
 
 A pack created before a value was set in `spellbook.yaml` carries the empty
 value it was scaffolded with. `sync-defaults` carries the configured values into
-existing packs - `url`, `email`, `githubUser` and `CONTRIBUTORS.json`:
+existing packs - `url`, `email` and `githubUser` - and writes a missing or empty
+`CONTRIBUTORS.json` with the default credit `create` writes:
 
 ```bash
 # report what would change, write nothing
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook sync-defaults --all
 
 # make the changes
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook sync-defaults --all --apply
 ```
 
 Only EMPTY fields are filled. A pack holding a different value keeps it and the
 difference is reported, so a deliberate per-pack choice is never discarded. It
-writes nothing without `--apply`.
+writes nothing without `--apply`. A pack whose `pack_metadata.json` or
+`CONTRIBUTORS.json` is not valid JSON is skipped and left untouched, and the
+command exits 1.
 
 `categories` is not synced: it is a per-pack decision, and `validate` already
 errors on an empty one rather than guessing.
@@ -288,10 +296,14 @@ gives every fetch parameter an empty `supportedModules`.
 same `-e DEMISTO_BASE_URL -e DEMISTO_API_KEY -e XSIAM_AUTH_ID` passthrough that
 `upload` does. Without them it reports the credentials as unset even when your
 shell has them set. When they are set, it checks their shape - the auth ID is
-a number, the API key the long string, and a swapped pair is named as swapped -
-then makes the tenant call `upload` makes and names the cause of a failure:
-rejected credentials, a missing auth ID, DNS, TLS, a proxy, or the console URL
-where the API URL belongs. Wrong settings fail it; no route to the tenant only
+a number, the API key the long string, and a swapped pair is named as swapped;
+the URL starts with `https://` (or `http://`) and carries no quotes, spaces or
+line break. `DEMISTO_ADVANCED_API_KEY` and `DEMISTO_API_KEY_ID`, which
+demisto-sdk sends in preference, count as the key and the auth ID. With all
+three set, as `upload` needs them, it makes the tenant call `upload` makes and
+names the cause of a failure:
+rejected credentials, DNS, TLS, a proxy, or a path after the host in
+`DEMISTO_BASE_URL`. Wrong settings fail it; no route to the tenant only
 warns, so CI builds without one still pass. `upload` runs the same checks
 first, because demisto-sdk reports every one of them only as "Could not connect
 to the server". A missing Git identity is only `[INFO]`: `--tag` alone needs
@@ -304,13 +316,20 @@ leaves out the lines that only report progress. Every line is kept in
 validation warnings in full where `upload` otherwise counts them in one line.
 `validate` and `build` leave out demisto-sdk's pull-request summary when it
 passed and report a pack's `.gitkeep` files as one finding; the same
-`--verbose` shows the summary.
+`--verbose` shows the summary. When a failure's summary names no code, as for a
+`BA102`, the closing line does (`demisto-sdk failed for MyPack on: BA102`).
 
 When the content directory is not a Git repository, `validate`, `build` and
 `upload` make a temporary one for demisto-sdk and remove it however the run
-ends, Ctrl-C included, retrying a removal that fails. One that stays is named
+ends, Ctrl-C and `docker stop` included, retrying a removal that fails. One that stays is named
 in a `[WARN]` (`sdk_git_cleanup_failed`) to delete by hand, since every later
 run would otherwise take it for your repository.
+
+`build` runs Spellbook's own checks under each pack's banner but does not stop
+on them: a pack they found errors in is built and ends on `[WARN] <pack>: built
+despite N findings that fail validate - run: spellbook validate <pack>`, and
+`upload` ends the same way. With `packaging.create_zip: false`, `build`
+validates and creates no zip.
 
 With neither `--platform` nor `--xsiam`, `upload` goes to Cortex Platform, as
 `--platform` does, and says so; demisto-sdk's own default, the XSOAR
@@ -318,13 +337,16 @@ marketplace, would leave every modelling, parsing and correlation rule out.
 Before contacting the tenant, even with `--skip-validation`, it names every
 item the target marketplace will leave out, which demisto-sdk does silently,
 and a pack missing `.pack-ignore` or `.secrets-ignore`; it refuses a pack
-without `README.md`, which demisto-sdk always fails to upload. A failed
+without `README.md` or with an unreadable `pack_metadata.json`, which
+demisto-sdk always fails to upload. A failed
 upload still fails, but a gateway error, a dropped connection or the tenant's
 cluster lock ("state must be 'Idle' but it's 'Installing'") is named, with the
 advice not to re-upload until the tenant has finished installing. A failed
 install dry run ("Dry Run failed for pack installation, got error (38002)") is
 named without a cause, since the same content has been seen to install on a
-later attempt: confirm no install is in progress, then upload once more.
+later attempt: confirm no install is in progress, then upload once more. A
+401 on the upload itself, a firewall's or proxy's page in the tenant's place,
+and demisto-sdk losing the tenant just after the check passed are named too.
 
 Both rule types are file sets whose stems must agree, because demisto-sdk
 enumerates the `.yml` and finds the rest by stem. Creating them by hand is the
@@ -374,7 +396,9 @@ demisto-sdk decodes it, so one saved as UTF-16 - what Windows PowerShell 5.1's
 ## Pack Attribution
 
 Every pack must carry `CONTRIBUTORS.json` at its root, and `validate` fails
-without it, so `create` always writes one and a new pack passes from the start.
+without it, so `create` always writes one. A new pack still fails `validate` until its `categories` is set:
+`create` says so, and `defaults.categories` in `spellbook.yaml` sets it for
+every new pack.
 
 It is seeded with a fixed Spellbook maintainer entry, `["Simon Sigre
 (packs@gocortex.io)"]`, NOT with `--author`. The two are different facts:
@@ -402,7 +426,7 @@ echo '["Your Name"]' > Packs/MyPack/CONTRIBUTORS.json
 When `validate` reports that Python content is not formatted, run:
 
 ```bash
-docker run --rm -v $(pwd):/content \
+docker run --rm -v "$PWD":/content \
   ghcr.io/gocortexio/spellbook format MyPack
 ```
 
@@ -472,11 +496,12 @@ exclude_packs: []
 
 validation:
   enabled: true
-  allow_warnings: true
 
 packaging:
   create_zip: true
 ```
+
+`validation.enabled: false` skips ruff, the pack's unit tests and demisto-sdk in `validate`, `validate-all` and `build`, and says so in a `[WARN]`; spellbook's own checks still run, and `validate` prints no `[PASS]`. Warnings never fail `validate`. An instance made by an earlier `init` carries `allow_warnings`, which spellbook has never read; `false` there is named in a `[WARN]`. A `skip_checks` list is not supported either, and is named the same way: suppress a demisto-sdk code in the pack's `.pack-ignore` instead.
 
 ## Version Management
 
@@ -490,7 +515,7 @@ python spellbook.py version SamplePack
 python spellbook.py set-version SamplePack 2.0.0
 
 # Set version and create Git tag (stages all pack files)
-python spellbook.py set-version SamplePack 2.0.0 --tag
+python spellbook.py set-version SamplePack 2.0.0 --tag -m "What changed in 2.0.0"
 
 # Increment revision (1.0.0 -> 1.0.1) - default behaviour
 python spellbook.py bump-version SamplePack
@@ -505,13 +530,13 @@ python spellbook.py bump-version SamplePack --minor
 python spellbook.py bump-version SamplePack --major
 
 # Bump version and create Git tag for CI/CD
-python spellbook.py bump-version SamplePack --tag
+python spellbook.py bump-version SamplePack --tag -m "Fix the widget parser"
 
 # Bump with custom commit message (for auto-closing issues)
 python spellbook.py bump-version SamplePack --tag -m "Closes #123"
 ```
 
-The `--tag` flag stages all files in the pack directory, commits them, and creates a Git tag in the format `PackName-v1.0.1`. Use `--message` or `-m` to specify a custom commit message for CI/CD integration. Push with `git push && git push origin PackName-v1.0.1` to trigger CI/CD builds.
+The `--tag` flag stages all files in the pack directory, commits them, and creates a Git tag in the format `PackName-v1.0.1`. Use `--message` or `-m` to specify a custom commit message for CI/CD integration. `--tag` commits the release note as it stands, so give the note with `-m`, which also becomes the commit message and the README history entry, or write `ReleaseNotes/<version>.md` first. Without either, Spellbook refuses rather than tag the placeholder note, and it refuses a tag that already exists, both before writing anything. Push with `git push && git push origin PackName-v1.0.1` to trigger CI/CD builds.
 
 ## Licence
 

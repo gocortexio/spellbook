@@ -10,31 +10,40 @@ Cortex Platform content packs.
 
 import hashlib
 import contextlib
+import errno
+import io
 import json
 import os
 import re
+import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import tempfile
 import uuid
 from pathlib import Path
 
 import click
 
 from spellbook import HOUSE_FROM_VERSION, PROMPT_FROM_VERSION, __version__, build_version
+from spellbook.config import InvalidConfig
 from spellbook.pack_builder import (
     EXCLUDED_PACKS,
+    NO_ZIP,
     PackBuilder,
     TEMP_REPO_ORIGIN_URL,
     UnreadablePackMetadata,
     gitdir_unreachable_issue,
     remove_temporary_git_dir,
     sdk_environment,
+    config_flag,
 )
-from spellbook.pack_template import PackAlreadyExists, PackTemplate
+from spellbook.pack_template import PackAlreadyExists, PackTemplate, pack_name_problem
 from spellbook.version_manager import VersionManager
 from spellbook.instance import InstanceManager
 from spellbook.xsiam_validator import (
+    ValidationIssue,
     XSIAMValidator,
     check_modeling_rule_activation,
     check_modeling_schemas,
@@ -43,17 +52,24 @@ from spellbook.xsiam_validator import (
 from spellbook.tenant import (
     INSTALLED_READ_KINDS,
     NETWORK_PATH_RULES,
+    check_base_url,
     check_credentials,
+    credential_variables,
+    describe_base_url,
     classify_upload_failure,
+    describe_page_refusal,
+    describe_sdk_connect_failure,
     describe_upload_failure,
     failed_upload_errors,
     installed_pack_version,
     probe_tenant,
+    shown_url,
+    verification_disabled,
 )
 from spellbook.upload_checks import (
-    _pack_marketplaces,
     check_marketplace_drops,
     check_pack_files,
+    check_pack_metadata,
 )
 from spellbook.content_importer import CorrelationImporter
 from spellbook.modeling_importer import DEFAULT_FROM_VERSION, ModelingRuleImporter
@@ -70,6 +86,7 @@ from spellbook.prompt_importer import (
 from spellbook.python_lint import run_ruff_format
 from spellbook.sdk_console import display_path, run_sdk_streamed
 from spellbook.template_renderer import (
+    NO_CONTENT_FOLDER,
     TemplateRenderer,
     list_templates,
 )
@@ -109,9 +126,28 @@ def get_version_info():
     }
 
 
-def check_environment(config_path: str, require_packs: bool = True) -> bool:
+def config_issue(error: InvalidConfig, location: str, message: str) -> ValidationIssue:
+    """An unusable spellbook.yaml as a finding, with why: and rule: lines.
+
+    It printed only a fix: line, so a grep on "  rule:" could not find it.
+    """
+    return ValidationIssue(
+        rule_name="config_invalid",
+        severity="error",
+        file_path=location,
+        message=message,
+        consequence="spellbook reads its settings from it, so nothing was run",
+        remediation=error.fix,
+    )
+
+
+def check_environment(config_path: str, require_packs: bool = True,
+                      stdin_example: str | None = None) -> bool:
     """Check that required files and directories exist.
-    
+
+    stdin_example is the piped Docker command a command that reads stdin
+    gives, with its -i: the generic hint omitted it, and named no command.
+
     Returns True if all checks pass, otherwise prints error and exits.
     """
     config_file = Path(config_path)
@@ -125,8 +161,11 @@ def check_environment(config_path: str, require_packs: bool = True) -> bool:
         if config_path == "spellbook.yaml":
             click.echo("  When using Docker, ensure you mount the content directory:")
             click.echo("")
-            click.echo("    docker run --rm -v $(pwd):/content \\")
-            click.echo("      ghcr.io/gocortexio/spellbook <command>")
+            if stdin_example:
+                click.echo(f"    {stdin_example}")
+            else:
+                click.echo('    docker run --rm -v "$PWD":/content \\')
+                click.echo("      ghcr.io/gocortexio/spellbook <command>")
             click.echo("")
             click.echo("  Run this command from your content instance directory")
             click.echo("  (the folder containing spellbook.yaml and Packs/).")
@@ -134,25 +173,94 @@ def check_environment(config_path: str, require_packs: bool = True) -> bool:
             click.echo(f"  Check that the path '{config_path}' is correct.")
         click.echo("")
         sys.exit(1)
-    
-    if require_packs:
+
+    # Read once here, so a file that is not YAML, holds a list, or points a
+    # directory outside the instance is refused as a finding rather than as
+    # the traceback each command's own PackBuilder raised.
+    try:
         builder = PackBuilder(config_path)
+    except InvalidConfig as error:
+        click.echo("")
+        for line in render_issue(config_issue(error, error.config_path, error.problem), "ERROR"):
+            click.echo(line)
+        click.echo("")
+        sys.exit(1)
+
+    if require_packs:
         if not builder.check_packs_dir_exists():
+            # spellbook.yaml was found, so the mount is right: the instance
+            # has no Packs/ yet, as a fresh clone has none (git keeps no
+            # empty folder). The mount advice sent the user the wrong way.
             click.echo("")
-            click.echo(f"[ERROR] Packs directory not found: {builder.packs_dir}")
+            click.echo(f"[ERROR] Packs directory not found: {display_path(builder.packs_dir)}")
             click.echo("")
-            click.echo("  The Packs/ directory is required for this command.")
+            if config_path == "spellbook.yaml":
+                where = f"{config_file.name} is here but {builder.packs_dir.name}/ is not"
+            else:
+                # Not "here": -c named a configuration in another folder.
+                where = (
+                    f"{display_path(config_file)} exists but "
+                    f"{display_path(builder.packs_dir)}/ does not"
+                )
+            click.echo(f"  {where}. create makes it:")
             click.echo("")
-            click.echo("  When using Docker, ensure you mount the content directory:")
-            click.echo("")
-            click.echo("    docker run --rm -v $(pwd):/content \\")
-            click.echo("      ghcr.io/gocortexio/spellbook <command>")
-            click.echo("")
-            click.echo("  Run this command from your content instance directory.")
+            click.echo('    docker run --rm -v "$PWD":/content \\')
+            click.echo(f"      ghcr.io/gocortexio/spellbook create MyPack{config_flag(config_path)}")
             click.echo("")
             sys.exit(1)
     
     return True
+
+
+# Where the image expects the user's folder, mounted with -v "$PWD":/content.
+CONTENT_MOUNT = Path("/content")
+
+
+def content_mount_missing(cwd: Path | None = None, mountinfo: str | None = None) -> bool:
+    """True when running in /content with nothing of the host mounted there.
+
+    Without -v, init and create wrote into the container's own /content,
+    reported [OK], and lost everything when the container exited. A mount
+    at /content or beneath it - CI mounts Packs/ and spellbook.yaml one by
+    one - counts. Outside /content, as from a source checkout, this is
+    never true.
+
+    Args:
+        cwd: The working directory; Path.cwd() when None.
+        mountinfo: /proc/self/mountinfo's text; read when None.
+    """
+    try:
+        if (cwd or Path.cwd()) != CONTENT_MOUNT:
+            return False
+        if mountinfo is None:
+            mountinfo = Path("/proc/self/mountinfo").read_text(encoding="utf-8")
+    except OSError:
+        return False
+    for line in mountinfo.splitlines():
+        fields = line.split()
+        target = fields[4] if len(fields) > 4 else ""
+        if target == str(CONTENT_MOUNT) or target.startswith(f"{CONTENT_MOUNT}/"):
+            return False
+    return True
+
+
+def refuse_unmounted(command: str) -> None:
+    """Refuse to write into an unmounted /content, which the container discards."""
+    for line in render_issue(ValidationIssue(
+        rule_name="content_not_mounted",
+        severity="error",
+        file_path=str(CONTENT_MOUNT),
+        message="no folder from the host is mounted here",
+        consequence=(
+            f"what {command.split()[0]} writes would be lost when the container exits"
+        ),
+        remediation=(
+            f'run it in the folder to work in, mounted: docker run --rm '
+            f'-v "$PWD":/content ghcr.io/gocortexio/spellbook {command}'
+        ),
+    ), "ERROR"):
+        click.echo(line)
+    sys.exit(1)
 
 
 def discover_sample_packs(builder: PackBuilder) -> list[str]:
@@ -167,30 +275,49 @@ def discover_sample_packs(builder: PackBuilder) -> list[str]:
     ]
 
 
-def fail_no_packs(builder: PackBuilder) -> None:
-    """Report an instance with no discoverable packs and exit non-zero.
+def fail_no_packs(builder: PackBuilder, command: str = "build") -> None:
+    """Report an instance with no discoverable packs and exit.
 
     Bulk commands must not succeed silently when nothing was found: in
     CI a missing volume mount would otherwise produce a green pipeline
-    and an empty release.
+    and an empty release. That exits 1.
+
+    An instance holding only the sample pack, as init leaves it, is
+    different: the mount is plainly there, and failing made the CI init
+    writes red from its first push. That is an [INFO] and exits 0.
+
+    Args:
+        builder: The instance's PackBuilder.
+        command: The single-pack command the sample can be run with by
+            name, "build" or "validate".
     """
-    click.echo("")
-    click.echo(f"[ERROR] No packs found in {builder.packs_dir}")
-    click.echo("")
     sample_packs = discover_sample_packs(builder)
     if sample_packs:
-        click.echo(f"  Sample pack(s) present but excluded from bulk operations: {', '.join(sample_packs)}")
-        click.echo("  Sample packs can be built directly by name. To create your own pack:")
+        done = "built" if command == "build" else "validated"
         click.echo("")
-        click.echo("    docker run --rm -v $(pwd):/content \\")
-        click.echo("      ghcr.io/gocortexio/spellbook create MyPack")
-    else:
-        click.echo("  When using Docker, ensure you mount the content directory:")
+        click.echo(
+            f"[INFO] No packs to {command} in {display_path(builder.packs_dir)}: "
+            f"{', '.join(sample_packs)} is example content, which bulk commands skip"
+        )
+        flag = config_flag(builder.config_path)
+        click.echo(
+            f"  Sample packs can be {done} directly by name, e.g. "
+            f"spellbook {command} {sample_packs[0]}{flag}. To create your own pack:"
+        )
         click.echo("")
-        click.echo("    docker run --rm -v $(pwd):/content \\")
-        click.echo("      ghcr.io/gocortexio/spellbook <command>")
+        click.echo('    docker run --rm -v "$PWD":/content \\')
+        click.echo(f"      ghcr.io/gocortexio/spellbook create MyPack{flag}")
         click.echo("")
-        click.echo("  Run this command from your content instance directory.")
+        sys.exit(0)
+    click.echo("")
+    click.echo(f"[ERROR] No packs found in {display_path(builder.packs_dir)}")
+    click.echo("")
+    click.echo("  When using Docker, ensure you mount the content directory:")
+    click.echo("")
+    click.echo('    docker run --rm -v "$PWD":/content \\')
+    click.echo("      ghcr.io/gocortexio/spellbook <command>")
+    click.echo("")
+    click.echo("  Run this command from your content instance directory.")
     click.echo("")
     sys.exit(1)
 
@@ -215,12 +342,18 @@ def report_tenant_readiness(
     Returns:
         "ok", "failed" for wrong settings, or "unreachable" for no route.
     """
-    credential_issues = check_credentials()
+    credential_issues = check_base_url() + check_credentials()
     for issue in credential_issues:
         for line in render_issue(issue, label):
             click.echo(line)
     if credential_issues:
         return "failed"
+
+    # Said before the unverified call, not after it, and for
+    # DEMISTO_VERIFY_SSL=false as well as --insecure.
+    disabled_by = verification_disabled(insecure)
+    if disabled_by:
+        click.echo(f"[WARN] Certificate validation: disabled ({disabled_by})")
 
     version, issue = probe_tenant(insecure)
     if issue is not None:
@@ -232,6 +365,24 @@ def report_tenant_readiness(
     if version is not None:
         click.echo(f"[OK] Tenant: reachable, credentials accepted (server {version})")
     return "ok"
+
+
+def upload_variables() -> list[tuple[str, str, str | None]]:
+    """The three settings upload needs: (name, the variable supplying it, value).
+
+    demisto_client sends DEMISTO_ADVANCED_API_KEY and DEMISTO_API_KEY_ID in
+    preference to DEMISTO_API_KEY and XSIAM_AUTH_ID, so either of a pair
+    supplies it. upload required DEMISTO_API_KEY and XSIAM_AUTH_ID by name
+    while check-init accepted the others, so `check-init && upload` passed
+    its first step and refused at its second; both read this now.
+    """
+    key_var, auth_var = credential_variables()
+    auth_var = auth_var or "XSIAM_AUTH_ID"
+    return [
+        ("DEMISTO_BASE_URL", "DEMISTO_BASE_URL", os.environ.get("DEMISTO_BASE_URL")),
+        ("DEMISTO_API_KEY", key_var, os.environ.get(key_var)),
+        ("XSIAM_AUTH_ID", auth_var, os.environ.get(auth_var)),
+    ]
 
 
 def validate_command(pack_name: str, config: str = "spellbook.yaml") -> str:
@@ -253,10 +404,12 @@ def validate_command(pack_name: str, config: str = "spellbook.yaml") -> str:
 def run_xsiam_validation(
     packs_dir: Path, pack_name: str, summarise_warnings: bool = False,
     config: str = "spellbook.yaml",
-) -> None:
+) -> int:
     """Run non-blocking XSIAM validation on a pack and display results.
 
-    Output uses grepable format. Does not block the calling operation.
+    Output uses grepable format. Does not block the calling operation, but
+    returns how many errors it found, so build and upload can say they went
+    ahead despite them (despite_findings).
 
     With summarise_warnings, errors still print in full but the warnings
     collapse to one [WARN] line that counts them, names their rules and says
@@ -270,6 +423,9 @@ def run_xsiam_validation(
         pack_name: The pack to validate.
         summarise_warnings: Print warnings as one counted line, not in full.
         config: The configuration the command was given, for that line.
+
+    Returns:
+        The number of errors, which fail validate.
     """
     xsiam_validator = XSIAMValidator(packs_dir)
     issues = xsiam_validator.validate_pack(pack_name)
@@ -286,6 +442,36 @@ def run_xsiam_validation(
             f"[WARN] {pack_name}: {len(warnings)} validation {noun} ({rules}); "
             f"run: {validate_command(pack_name, config)} for details"
         )
+    return sum(1 for issue in issues if issue.severity == "error")
+
+
+def despite_findings(pack_name: str, errors: int, done: str, config: str) -> str:
+    """The line build and upload end a pack on when its own checks found errors.
+
+    Those checks do not block build or upload, by design, but their [ERROR]
+    lines and a closing [OK] read as a contradiction - validate fails the
+    same pack - so this says the pack went ahead anyway, and how to see why
+    validate would not.
+    """
+    noun = "finding that fails" if errors == 1 else "findings that fail"
+    return (
+        f"[WARN] {pack_name}: {done} despite {errors} {noun} validate - "
+        f"run: {validate_command(pack_name, config)}"
+    )
+
+
+def build_checks(packs_dir: Path, config: str):
+    """spellbook's own checks as build runs them, under each pack's banner.
+
+    build --all printed every pack's findings before the first banner, so
+    none sat with its pack. Returns what build_pack calls with a pack's name:
+    it prints the findings and returns the despite_findings line to end the
+    pack on once it is built, or None.
+    """
+    def check(pack_name: str) -> str | None:
+        errors = run_xsiam_validation(packs_dir, pack_name, config=config)
+        return despite_findings(pack_name, errors, "built", config) if errors else None
+    return check
 
 
 def pack_current_version(pack_path: Path) -> str | None:
@@ -298,6 +484,20 @@ def pack_current_version(pack_path: Path) -> str | None:
         return None
     version = metadata.get("currentVersion") if isinstance(metadata, dict) else None
     return str(version) if version else None
+
+
+def scratch_console_log() -> Path | None:
+    """Make a temporary file for an upload's console output, or None.
+
+    For an upload whose log folder cannot be created: the output is read back
+    from it to explain a failure, and the caller removes it afterwards.
+    """
+    try:
+        handle, name = tempfile.mkstemp(prefix="spellbook-upload-", suffix=".log")
+    except OSError:
+        return None
+    os.close(handle)
+    return Path(name)
 
 
 def explain_upload_failure(
@@ -321,7 +521,12 @@ def explain_upload_failure(
     it does not: the tenant answered, and installed nothing from this upload,
     so a listed version would be an earlier install's, and the read cannot
     show the one thing the advice asks to confirm, that no install is in
-    progress. Prints nothing for any other failure, or when there is no log
+    progress. Nor after a 401 on the upload itself, which installed nothing.
+
+    With no row for the pack, demisto-sdk stopped before its summary: a
+    crash on a refusal that is a firewall's or proxy's page, or its own first
+    call to the tenant failing moments after upload's check passed, is named
+    instead. Prints nothing for any other failure, or when there is no log
     to read. It never changes the outcome: the caller still reports the
     failure and exits with the SDK's code.
 
@@ -338,7 +543,16 @@ def explain_upload_failure(
         return
     pack_name = pack_path.name
     error = failed_upload_errors(output).get(pack_name)
-    kind = classify_upload_failure(error) if error is not None else None
+    if error is None:
+        # No row for the pack: demisto-sdk stopped before its summary.
+        issue = (describe_page_refusal(output, pack_name)
+                 or describe_sdk_connect_failure(output, pack_name))
+        if issue is not None:
+            click.echo("")
+            for line in render_issue(issue, "ERROR"):
+                click.echo(line)
+        return
+    kind = classify_upload_failure(error)
     if kind is None:
         return
 
@@ -354,6 +568,11 @@ def explain_upload_failure(
             f"[INFO] {pack_name}: the tenant lists version {installed} as installed"
             f"{f' (this pack is {version})' if version else ''}; that cannot show "
             f"whether an install is still running"
+        )
+    elif installed == "":
+        click.echo(
+            f"[INFO] {pack_name}: the tenant lists the pack as installed, without a "
+            f"version; that cannot show whether an install is still running"
         )
     elif problem:
         click.echo(f"[INFO] {pack_name}: could not read the tenant's installed packs: {problem}")
@@ -375,6 +594,30 @@ def normalise_version(version: str) -> str:
     return version
 
 
+def refuse_unbumpable_version(pack_name: str, raw_version, config: str = "spellbook.yaml") -> None:
+    """Refuse to bump a currentVersion that is not X.Y.Z, and exit.
+
+    Nothing has been written when this runs. The set-version example pads a
+    short numeric version ("2.1" becomes 2.1.0), the reading most likely
+    meant; anything else gets the X.Y.Z placeholder.
+    """
+    parts = normalise_version(str(raw_version)).split(".")
+    if 0 < len(parts) < 3 and all(part.isdigit() for part in parts):
+        example = ".".join(parts + ["0"] * (3 - len(parts)))
+    else:
+        example = "X.Y.Z"
+    click.echo(
+        f"[ERROR] {pack_name}: pack_metadata.json's currentVersion "
+        f"{json.dumps(raw_version)} is not X.Y.Z, so it cannot be bumped"
+    )
+    click.echo("")
+    click.echo("  No files were changed. Set the version you mean, then bump from there:")
+    click.echo("")
+    click.echo(f"    spellbook set-version {pack_name} {example}{config_flag(config)}")
+    click.echo("")
+    sys.exit(1)
+
+
 # Windows consoles do not send EOF on Ctrl+D; cmd and PowerShell use Ctrl+Z
 # followed by Enter. Naming only Ctrl+D left Windows and WSL users with no way
 # to end an interactive paste.
@@ -389,7 +632,8 @@ TERMINAL_LINE_LIMIT = 4095
 
 
 def read_stdin_or_exit(kind: str, example: str, paste: bool = True,
-                       strict_utf8: bool = False) -> str:
+                       strict_utf8: bool = False,
+                       file_example: str | None = None) -> str:
     """Read piped or pasted content from stdin, or exit explaining why not.
 
     An empty read has two very different causes and they need different advice.
@@ -419,12 +663,19 @@ def read_stdin_or_exit(kind: str, example: str, paste: bool = True,
             file is read. Without it the image's locale decodes stdin with
             surrogateescape, and a byte that is not UTF-8 arrives as a lone
             surrogate, to be misreported later as a control character.
+        file_example: A complete invocation that reads the input from a file
+            instead, for a command that takes one (summon prompt's
+            --prompt-file). Named first when nothing is received.
 
     Returns:
         The content read from stdin.
     """
-    if paste:
+    # Paste instructions only where a paste can happen: at a terminal. A pipe
+    # or a file on stdin was told to paste and press Ctrl+D too.
+    if paste and sys.stdin.isatty():
         click.echo(f"Reading from stdin (paste {kind}, then {STDIN_EOF_HINT} to finish)")
+    elif paste:
+        click.echo(f"Reading {kind} from stdin")
     else:
         click.echo(f"Reading the {kind} from stdin")
     click.echo("")
@@ -432,41 +683,73 @@ def read_stdin_or_exit(kind: str, example: str, paste: bool = True,
     try:
         content = _read_stdin(strict_utf8)
     except KeyboardInterrupt:
+        # 130, as a shell gives a command stopped by Ctrl+C: exiting 0 let
+        # "summon ... && build" carry on as if the summon had happened.
         click.echo("")
-        click.echo("[INFO] Cancelled")
-        sys.exit(0)
+        click.echo("[INFO] Cancelled - nothing was written")
+        sys.exit(130)
     except UnicodeDecodeError as e:
-        click.echo(f"[ERROR] stdin is not UTF-8 text ({e.reason} at byte {e.start})")
+        click.echo(f"[ERROR] stdin is not UTF-8 text ({where_not_utf8(e)})")
         click.echo("")
         click.echo(f"  Save the {kind} as UTF-8 and pipe it in again:")
         click.echo(f"    {example}")
         click.echo("")
         sys.exit(1)
 
-    if content.strip():
+    # A leading byte-order mark marks the encoding; it is no text.
+    if content.lstrip("\ufeff").strip():
         if sys.stdin.isatty():
             _warn_about_cut_lines(content, kind, example)
         return content
 
-    click.echo("[ERROR] No input received")
+    click.echo(f"[ERROR] No {kind} received")
     click.echo("")
     if not sys.stdin.isatty():
-        click.echo("  stdin is not a terminal and delivered nothing. Either the")
-        click.echo("  container was started without -i, so it read end-of-file")
-        click.echo("  immediately, or the input that was piped in is empty.")
+        if content:
+            # Something arrived, so -i was given: only its content is at fault.
+            click.echo("  stdin delivered only blank lines: the input that was")
+            click.echo(f"  piped in holds no {kind}.")
+        else:
+            click.echo("  stdin is not a terminal and delivered nothing. Either the")
+            click.echo("  container was started without -i, so it read end-of-file")
+            click.echo("  immediately, or the input that was piped in is empty.")
         click.echo("")
-        click.echo("  To pipe a file in, add -i:")
+        if file_example:
+            click.echo("  Keep it in a file inside the content directory and pass")
+            click.echo("  --prompt-file:")
+            click.echo(f"    {file_example}")
+            click.echo("")
+            click.echo("  or pipe it in with -i:")
+        elif content:
+            click.echo(f"  Pipe in a file that holds the {kind}:")
+        else:
+            click.echo("  To pipe a file in, add -i:")
         click.echo(f"    {example}")
         if paste:
+            # The command is the one in the pipe example, not a placeholder.
+            _, image, command = example.partition("ghcr.io/gocortexio/spellbook ")
             click.echo("")
             click.echo("  To paste interactively, add -it and run without a pipe:")
             click.echo("    docker run -it --rm -v \"$PWD\":/content \\")
-            click.echo("      ghcr.io/gocortexio/spellbook <command>")
+            click.echo(f"      ghcr.io/gocortexio/spellbook {command if image else '<command>'}")
     else:
         click.echo(f"  Paste the {kind} and press {STDIN_EOF_HINT}, or pipe it in:")
         click.echo(f"    {example}")
     click.echo("")
     sys.exit(1)
+
+
+def where_not_utf8(error: UnicodeDecodeError) -> str:
+    """Name where text stopped being UTF-8: its line, and its byte on that line.
+
+    Both counted from 1, as an editor counts them. The codec's own reason
+    ("invalid continuation byte") describes the encoding, not the text, and its
+    offset counted from 0 across the whole input.
+    """
+    data = error.object
+    line = data.count(b"\n", 0, error.start) + 1
+    byte = error.start - (data.rfind(b"\n", 0, error.start) + 1) + 1
+    return f"line {line}, byte {byte}"
 
 
 def _read_stdin(strict_utf8: bool) -> str:
@@ -510,6 +793,16 @@ def _warn_about_cut_lines(content: str, kind: str, example: str) -> None:
     click.echo("")
 
 
+def metadata_error_shown(error: Exception) -> str:
+    """An unreadable pack_metadata.json's message, its path named from here.
+
+    The message opens with the file's path; named from the content
+    directory, not as /content/..., a path only the container has.
+    """
+    path, separator, reason = str(error).partition(": ")
+    return f"{display_path(Path(path))}{separator}{reason}" if separator else str(error)
+
+
 def abort_on_unreadable_metadata(error: Exception) -> None:
     """Turn an unreadable pack_metadata.json into a refusal, not a traceback.
 
@@ -518,13 +811,119 @@ def abort_on_unreadable_metadata(error: Exception) -> None:
     real file with it.
     """
     click.echo("")
-    click.echo(f"[ERROR] {error}")
+    click.echo(f"[ERROR] {metadata_error_shown(error)}")
     click.echo("")
     click.echo("  Refusing to continue: a command that cannot read this file")
     click.echo("  cannot safely write it, and writing would replace the pack's")
     click.echo("  metadata with a near-empty stub.")
     click.echo("")
     click.echo("  Fix the JSON, then run the command again.")
+    click.echo("")
+    sys.exit(1)
+
+
+def running_in_container() -> bool:
+    """Whether spellbook runs in a container, as the image runs it."""
+    return Path("/.dockerenv").exists() or Path("/run/.containerenv").exists()
+
+
+def _inside_cwd(path: Path) -> bool:
+    """Whether the path is in the working directory - in Docker, the mount."""
+    try:
+        path.resolve().relative_to(Path.cwd().resolve())
+    except (OSError, ValueError):
+        return False
+    return True
+
+
+def _refusing_path(error: OSError) -> Path | None:
+    """The file or folder whose permissions refused the access.
+
+    A path that exists refused it with its own bits: a file opened for
+    writing, or a folder listed. One not there yet was refused by its folder.
+    One that cannot even be looked at sits in a folder that may not be
+    searched, and the nearest folder that can be looked at is that one.
+    """
+    if not error.filename:
+        return None
+    path = Path(error.filename)
+    try:
+        path.stat()
+        return path
+    except FileNotFoundError:
+        return path.parent
+    except OSError:
+        pass
+    for parent in path.parents:
+        try:
+            parent.stat()
+            return parent
+        except OSError:
+            continue
+    return None
+
+
+def explain_os_error(error: OSError, access: str = "write") -> None:
+    """Say why a file could not be read or written, and how to fix it.
+
+    The image runs as uid 1000 (USER spellbook). A mounted folder owned by
+    another uid - a CI runner's checkout is uid 1001, as README_CICD.md says -
+    cannot be written by it, and that used to surface as a raw PermissionError
+    traceback, or as "[Errno 13] ..." once per rule.
+
+    The advice names what refused - a file opened for writing is refused by
+    its own bits, not its folder's - and fits who owns it: running as the
+    owner cannot help when spellbook already runs as the owner, and a path
+    outside the mounted folder is the image's own, which no --user reaches.
+    For that one nothing is said here; the caller says where the file has
+    to be.
+    """
+    if error.errno == errno.EROFS:
+        click.echo("  The folder is mounted read-only: mount it without :ro.")
+        return
+    if error.errno not in (errno.EACCES, errno.EPERM):
+        return
+    refusing = _refusing_path(error)
+    in_container = running_in_container()
+    if refusing is not None and in_container and not _inside_cwd(refusing):
+        return
+    try:
+        is_file = refusing is not None and refusing.is_file()
+        owner = refusing.stat().st_uid if refusing is not None else None
+    except OSError:
+        is_file, owner = False, None
+    kind = "file" if is_file else "folder"
+    where = display_path(refusing) if refusing is not None else f"this {kind}"
+    allowed = "readable" if access == "read" else "writable"
+    uid = os.getuid() if hasattr(os, "getuid") else None
+    if uid is not None and owner == uid:
+        mode = "u+rwx" if kind == "folder" else ("u+r" if access == "read" else "u+w")
+        click.echo(f"  {where} belongs to uid {uid}, the user spellbook runs as, but is not {allowed}.")
+        click.echo(f"  Make it {allowed}: chmod {mode} {where}")
+    elif uid is not None and in_container:
+        click.echo(f"  The container runs as uid {uid}, which {where} does not allow.")
+        click.echo(f"  Run it as the {kind}'s owner (docker run --user \"$(id -u):$(id -g)\" ...),")
+        click.echo(f"  or make the {kind} {allowed} by uid {uid}.")
+    elif uid is not None:
+        click.echo(f"  This user (uid {uid}) is not allowed there: run as the")
+        click.echo(f"  {kind}'s owner, or change its permissions.")
+    else:
+        click.echo(f"  {where} is not {allowed} by this user: change its permissions.")
+
+
+def abort_on_os_error(error: OSError, verb: str, written: str) -> None:
+    """Turn an OSError into one [ERROR] naming the path, then exit 1.
+
+    Args:
+        error: What open, mkdir or stat raised.
+        verb: What was being done to the path: read, write or create.
+        written: Whether anything was written, said as a sentence.
+    """
+    path = display_path(Path(error.filename)) if error.filename else "a file"
+    click.echo(f"[ERROR] Cannot {verb} {path}: {error.strerror or error}")
+    click.echo("")
+    explain_os_error(error, "read" if verb == "read" else "write")
+    click.echo(f"  {written}")
     click.echo("")
     sys.exit(1)
 
@@ -564,12 +963,18 @@ def check_git_repository(command_name: str = "bump-version") -> bool:
                 click.echo("  owned by a different user than the one running this command.")
                 click.echo("  Do NOT run 'git init' - the repository is already initialised.")
                 click.echo("")
-                click.echo("  In a container, this usually means a mounted gitconfig replaced")
-                click.echo("  the image's own. Add the setting back for this run:")
+                # It blamed a mounted gitconfig, which cannot cause this: the
+                # image sets safe.directory in the SYSTEM config, and a
+                # mounted global one adds to that rather than replacing it.
+                click.echo("  Outside Docker, mark it safe as git says above. The image")
+                click.echo("  already marks every path safe in its system gitconfig, so in")
+                click.echo("  Docker this means that file was not read (GIT_CONFIG_NOSYSTEM")
+                click.echo("  or GIT_CONFIG_SYSTEM is set). Unset it, or add the setting for")
+                click.echo("  this run:")
                 click.echo("")
                 click.echo("    -e GIT_CONFIG_COUNT=1 \\")
                 click.echo("    -e GIT_CONFIG_KEY_0=safe.directory \\")
-                click.echo("    -e GIT_CONFIG_VALUE_0=<the path you mounted at>")
+                click.echo("    -e GIT_CONFIG_VALUE_0='*'")
                 click.echo("")
                 sys.exit(1)
 
@@ -648,7 +1053,10 @@ def resolve_pack_argument(pack_argument: str, packs_dir: Path) -> Path:
     return literal
 
 
-def check_git_identity(command_name: str = "bump-version", pack_name: str = "MyPack") -> bool:
+def check_git_identity(
+    command_name: str = "bump-version", pack_name: str = "MyPack", new_version: str | None = None,
+    options: str = "--tag",
+) -> bool:
     """
     Check that git user.name and user.email are set, exiting if they are not.
 
@@ -662,6 +1070,13 @@ def check_git_identity(command_name: str = "bump-version", pack_name: str = "MyP
     Args:
         command_name: Name of command for error messages.
         pack_name: Pack name to show in the remediation example.
+        new_version: The version set-version was given, which its example
+            needs: without it the command copied from the hint is a usage
+            error.
+        options: The options the example repeats, --tag among them
+            (tag_options). With --tag alone, the copied command lost the
+            bump level and -m, so it bumped the wrong level or was refused
+            for its placeholder release note.
 
     Returns:
         True if the identity is configured, exits with error otherwise.
@@ -702,9 +1117,75 @@ def check_git_identity(command_name: str = "bump-version", pack_name: str = "MyP
     click.echo("When using Docker, mount your git config:")
     click.echo("")
     click.echo("  docker run --rm \\")
-    click.echo("    -v $(pwd):/content \\")
+    click.echo('    -v "$PWD":/content \\')
     click.echo("    -v ~/.gitconfig:/home/spellbook/.gitconfig:ro \\")
-    click.echo(f"    ghcr.io/gocortexio/spellbook {command_name} {pack_name} --tag")
+    arguments = f"{pack_name} {new_version}" if new_version else pack_name
+    click.echo(f"    ghcr.io/gocortexio/spellbook {command_name} {arguments} {options}")
+    click.echo("")
+    sys.exit(1)
+
+
+def tag_options(level: str, message: str | None, config: str) -> str:
+    """The options a --tag hint repeats: the bump level, --tag, the -m given
+    (or a placeholder to replace, since --tag refuses to commit the
+    placeholder release note) and a configuration other than the default."""
+    words = [level] if level else []
+    words += ["--tag", "-m", shlex.quote(message) if message else '"What changed"']
+    if config != "spellbook.yaml":
+        words += ["-c", shlex.quote(config)]
+    return " ".join(words)
+
+
+def release_note_file(pack_path: Path, version: str) -> Path:
+    """The release note a version's notes are written to, existing or not."""
+    return pack_path / "ReleaseNotes" / (version.replace(".", "_") + ".md")
+
+
+# The bullet create_release_notes writes when it has no message to write.
+RELEASE_NOTE_PLACEHOLDER = "- (Describe the changes in this version.)"
+
+
+def refuse_placeholder_release_note(
+    pack_name: str, version: str, pack_path: Path, message: str | None, example: str
+) -> None:
+    """Refuse a --tag release whose release note would be the placeholder.
+
+    --tag commits the release note as it stands and tags that commit. Without
+    -m the note was the placeholder, so the tagged release carried "(Describe
+    the changes in this version.)" while the same run said to update it -
+    which by then meant amending a commit and moving a tag. -m fills only a
+    note that does not exist yet, so an existing placeholder is refused too.
+    Runs before anything is written.
+    """
+    note = release_note_file(pack_path, version)
+    shown = f"ReleaseNotes/{note.name}"
+    if note.exists():
+        try:
+            if RELEASE_NOTE_PLACEHOLDER not in note.read_text(encoding="utf-8"):
+                return
+        except (OSError, UnicodeDecodeError):
+            return
+        click.echo(
+            f"[ERROR] {pack_name}: {shown} still holds the placeholder, and --tag "
+            f"would commit and tag it"
+        )
+        click.echo("")
+        click.echo("  No files were changed. Write the changes into it, then run the")
+        click.echo("  command again; -m does not replace an existing note.")
+        click.echo("")
+        sys.exit(1)
+    if message:
+        return
+    click.echo(
+        f"[ERROR] {pack_name}: --tag without -m would commit and tag a placeholder "
+        f"release note"
+    )
+    click.echo("")
+    click.echo("  No files were changed. Give the release note with -m:")
+    click.echo("")
+    click.echo(f"    {example}")
+    click.echo("")
+    click.echo(f"  or write {shown} first and run the command again.")
     click.echo("")
     sys.exit(1)
 
@@ -740,7 +1221,7 @@ def create_release_notes(pack_name: str, version: str, pack_path: Path, message:
     if not release_notes_path.exists():
         display_name = pack_name
         try:
-            metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8"))
+            metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8-sig"))
             if isinstance(metadata, dict) and isinstance(metadata.get("name"), str) and metadata["name"].strip():
                 display_name = metadata["name"].strip()
         except (OSError, UnicodeDecodeError, ValueError):
@@ -756,20 +1237,24 @@ def create_release_notes(pack_name: str, version: str, pack_path: Path, message:
             # rule, a modelling rule and a correlation rule by invented names,
             # whether or not the pack had them, and the store rejects an item
             # header that matches no item (RN114).
-            release_content = f"## {display_name}\n\n- (Describe the changes in this version.)\n"
+            release_content = f"## {display_name}\n\n{RELEASE_NOTE_PLACEHOLDER}\n"
             with open(release_notes_path, "w", encoding="utf-8") as f:
                 f.write(release_content)
             click.echo(f"[OK] Created release notes: ReleaseNotes/{version_filename}")
             click.echo("")
             click.echo("[INFO] Remember to update the release notes with your changes:")
-            click.echo(f"       {release_notes_path}")
+            click.echo(f"       {display_path(release_notes_path)}")
             click.echo("       For changes to particular items, list them under a content")
             click.echo("       type instead: `#### Correlation Rules` then `##### <rule name>`.")
+    else:
+        # Kept without a word, a hand-written note for the version looked
+        # as if the bump had ignored it, or as if it had been replaced.
+        click.echo(f"[INFO] Kept the existing release notes: ReleaseNotes/{version_filename}")
 
     return release_notes_path
 
 
-def update_version_history(pack_name: str, pack_path: Path, version: str, commit_message: str) -> None:
+def update_version_history(pack_name: str, pack_path: Path, version: str, commit_message: str) -> bool:
     """
     Insert a single new version entry into the version history in a pack README.md.
 
@@ -787,6 +1272,9 @@ def update_version_history(pack_name: str, pack_path: Path, version: str, commit
         pack_path: Path to the pack directory.
         version: Version string for the new entry (e.g. "1.2.3").
         commit_message: The commit message to use as the version history entry.
+
+    Returns:
+        True when README.md was written, False when it was skipped.
     """
     readme_path = pack_path / "README.md"
     if not readme_path.exists():
@@ -826,27 +1314,104 @@ def update_version_history(pack_name: str, pack_path: Path, version: str, commit
 
     readme_path.write_text(new_content, encoding="utf-8")
     click.echo(f"[OK] Updated version history in {pack_name}/README.md")
+    return True
 
 
-def create_pack_tag(pack_name: str, version: str, pack_path: Path, command_name: str = "bump-version", message: str | None = None) -> bool:
+def refuse_existing_tag(pack_name: str, version: str) -> None:
+    """Refuse a --tag release whose tag already exists, before anything is written.
+
+    git refused the tag only after the version, release note and README
+    history were written and committed, so a second untagged commit carried
+    a second history entry while the tag stayed on the old commit.
+    """
+    tag_name = f"{pack_name}-v{version}"
+    try:
+        found = subprocess.run(
+            ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag_name}"],
+            capture_output=True, text=True,
+        ).returncode == 0
+    except FileNotFoundError:
+        return
+    if not found:
+        return
+    click.echo(f"[ERROR] {pack_name}: tag {tag_name} already exists")
+    click.echo("")
+    click.echo("  No files were changed. Choose a new version, or, if the tag was")
+    click.echo("  never pushed, delete it first:")
+    click.echo("")
+    click.echo(f"    git tag -d {tag_name}")
+    click.echo("")
+    sys.exit(1)
+
+
+def report_tag_failure(
+    pack_name: str, tag_name: str, commit_message: str, pack_path: Path,
+    step: str, detail: str, written: list[Path],
+) -> None:
+    """Name a failed git step of --tag, what was written, and the way out."""
+    reason = detail.splitlines()[0] if detail else "git exited non-zero"
+    where = display_path(pack_path)
+    files = ", ".join(display_path(path) for path in written) or where
+    click.echo("")
+    if step == "tag":
+        click.echo(f"[ERROR] {pack_name}: committed, but git could not create tag {tag_name}: {reason}")
+        click.echo("")
+        click.echo("  Fix what git reported, then tag the commit by hand:")
+        click.echo("")
+        click.echo(f"    git tag {tag_name}")
+        click.echo("")
+        return
+    click.echo(
+        f"[ERROR] {pack_name}: git could not {step} the release, so nothing was "
+        f"committed or tagged: {reason}"
+    )
+    click.echo("")
+    click.echo(f"  Written and left uncommitted: {files}")
+    click.echo("")
+    click.echo("  Fix what git reported, then commit and tag by hand:")
+    click.echo("")
+    # Quoted for the shell it is pasted into: json.dumps wrapped it in double
+    # quotes, where $ and backticks expand, and escaped a non-ASCII letter.
+    click.echo(
+        f"    git add {shlex.quote(where)} && git commit -m {shlex.quote(commit_message)} "
+        f"&& git tag {tag_name}"
+    )
+    click.echo("")
+    click.echo("  Or undo the writes: restore the changed files from git")
+    click.echo("  (git checkout HEAD -- <file>) and delete a new release note.")
+    click.echo("")
+
+
+def create_pack_tag(
+    pack_name: str, version: str, pack_path: Path, command_name: str = "bump-version",
+    message: str | None = None, written: list[Path] | None = None,
+) -> bool:
     """
     Stage all files in pack directory, commit, and create a Git tag.
-    
+
+    A git failure exits 1 with an [ERROR] that names what this run wrote and
+    how to finish or undo it. It was a [WARN] and exit 0, which left a
+    bumped, uncommitted pack behind a line that said only "Failed to create
+    Git tag" - even when it was `git add` that failed.
+
     Args:
         pack_name: Name of the pack.
         version: Version string (without 'v' prefix).
         pack_path: Path to the pack directory.
         command_name: Name of command for error messages.
         message: Optional custom commit message. If not provided, uses default format.
-    
+        written: The files this run wrote, for the failure message.
+
     Returns:
-        True if successful, False otherwise.
+        True if successful; a git failure exits.
     """
     # Callers preflight this before writing anything; repeated here so the
     # helper stays safe to call on its own.
     check_git_identity(command_name, pack_name)
 
     tag_name = f"{pack_name}-v{version}"
+    commit_message = message if message else f"{pack_name} v{version}"
+    step = "stage"
     try:
         subprocess.run(
             ["git", "add", str(pack_path)],
@@ -854,7 +1419,7 @@ def create_pack_tag(pack_name: str, version: str, pack_path: Path, command_name:
             text=True,
             check=True
         )
-        commit_message = message if message else f"{pack_name} v{version}"
+        step = "commit"
         subprocess.run(
             ["git", "commit", "-m", commit_message],
             capture_output=True,
@@ -862,6 +1427,7 @@ def create_pack_tag(pack_name: str, version: str, pack_path: Path, command_name:
             check=True
         )
         click.echo(f"[OK] Committed: {commit_message}")
+        step = "tag"
         subprocess.run(
             ["git", "tag", tag_name],
             capture_output=True,
@@ -872,47 +1438,14 @@ def create_pack_tag(pack_name: str, version: str, pack_path: Path, command_name:
         click.echo(f"     Push with: git push && git push origin {tag_name}")
         return True
     except subprocess.CalledProcessError as e:
-        click.echo(f"[WARN] Failed to create Git tag: {e.stderr.strip()}")
-        return False
+        report_tag_failure(
+            pack_name, tag_name, commit_message, pack_path, step,
+            (e.stderr or e.stdout or "").strip(), written or [],
+        )
+        sys.exit(1)
     except FileNotFoundError:
         click.echo("[WARN] Git not found, skipping tag creation")
         return False
-
-
-BANNER = r"""
-                                  ....
-                                .'' .'''
-.                             .'   :
-\\                          .:    :
- \\                        _:    :       ..----.._
-  \\                    .:::.....:::.. .'         ''.
-   \\                 .'  #-. .-######'     #        '.
-    \\                 '.##'/ ' ################       :
-     \\                  #####################         :
-      \\               ..##.-.#### .''''###'.._        :
-       \\             :--:########:            '.    .' :
-        \\..__...--.. :--:#######.'   '.         '.     :
-        :     :  : : '':'-:'':'::        .         '.  .'
-        '---'''..: :    ':    '..'''.      '.        :'
-           \\  :: : :     '      ''''''.     '.      .:
-            \\ ::  : :     '            '.      '      :
-             \\::   : :           ....' ..:       '     '.
-              \\::  : :    .....####\\ .~~.:.             :
-               \\':.:.:.:'#########.===. ~ |.'-.   . '''.. :
-                \\    .'  ########## \ \ _.' '. '-.       '''.
-                :\\  :     ########   \ \      '.  '-.        :
-               :  \\'    '   #### :    \ \      :.    '-.      :
-              :  .'\\   :'  :     :     \ \       :      '-.    :
-             : .'  .\\  '  :      :     :\ \       :        '.   :
-             ::   :  \\'  :.      :     : \ \      :          '. :
-             ::. :    \\  : :      :    ;  \ \     :           '.:
-              : ':    '\\ :  :     :     :  \:\     :        ..'
-                 :    ' \\ :        :     ;  \|      :   .'''
-                 '.   '  \\:                         :.''
-                  .:..... \\:       :            ..''
-                 '._____|'.\\......'''''''.:..'''
-                            \\
-"""
 
 
 @click.group(invoke_without_command=True)
@@ -926,15 +1459,15 @@ def cli(ctx):
     """
     if ctx.invoked_subcommand is None:
         versions = get_version_info()
-        click.echo(BANNER)
         click.echo("  GoCortex Spellbook")
         click.echo("  Cortex Platform Content Pack Builder")
         click.echo("")
-        click.echo(f"  spellbook-version: {versions['spellbook']}")
+        # The build stamp --version shows, so the two agree on what is running.
+        click.echo(f"  spellbook-version: {build_version()}")
         click.echo(f"  demisto-sdk-version: {versions['demisto_sdk']} {versions['demisto_sdk_note']}")
         click.echo(f"  python-version: {versions['python']}")
         click.echo("")
-        click.echo("  Run 'spellbook.py --help' for available commands.")
+        click.echo("  Run 'spellbook --help' for available commands.")
         click.echo("")
 
 
@@ -956,17 +1489,20 @@ def cli(ctx):
     "--no-ci",
     is_flag=True,
     default=False,
-    help="Skip creating GitHub Actions workflows."
+    help="Skip the GitHub Actions and GitLab CI files."
 )
 def init(instance_name, author, description, no_ci):
     """Initialise a new content instance.
 
-    Creates a new folder with its own Git structure, GitHub Actions,
-    and starter pack. The instance is independent from Spellbook
-    and can be pushed to your own repository.
+    Creates a new folder holding spellbook.yaml, Packs/ with SamplePack, and
+    GitHub Actions and GitLab CI files. Run git init in it afterwards. The
+    instance is independent from Spellbook and can be pushed to your own
+    repository.
     """
     click.echo(f"Spellbook v{__version__}")
     click.echo("")
+    if content_mount_missing():
+        refuse_unmounted(f"init {instance_name}")
     manager = InstanceManager()
     try:
         instance_path = manager.create_instance(
@@ -975,7 +1511,7 @@ def init(instance_name, author, description, no_ci):
             description=description,
             include_ci=not no_ci
         )
-        click.echo(f"[OK] Created instance: {instance_path}")
+        click.echo(f"[OK] Created instance: {display_path(instance_path)}")
         click.echo("")
         click.echo("Next steps:")
         click.echo(f"  1. cd {instance_name}")
@@ -988,11 +1524,10 @@ def init(instance_name, author, description, no_ci):
         click.echo("  6. git remote add origin <your-repo-url>")
         click.echo("  7. git push -u origin main")
         click.echo("")
-        click.echo("Then start developing your packs in Packs/")
-        click.echo("")
-        click.echo("To build packs (creates zip in artifacts/):")
-        click.echo("  docker run --rm -v $(pwd):/content ghcr.io/gocortexio/spellbook:latest build --all")
-    except FileExistsError as e:
+        click.echo("Then create your first pack in Packs/ and build it (a zip in artifacts/):")
+        click.echo('  docker run --rm -v "$PWD":/content ghcr.io/gocortexio/spellbook create MyPack')
+        click.echo('  docker run --rm -v "$PWD":/content ghcr.io/gocortexio/spellbook build MyPack')
+    except (FileExistsError, ValueError) as e:
         click.echo(f"[ERROR] {e}")
         sys.exit(1)
 
@@ -1004,8 +1539,16 @@ def list_instances():
     instances = manager.list_instances()
 
     if not instances:
+        # It scans sub-folders only, so run inside an instance - as README's
+        # command table had it - it found nothing and suggested nesting one.
+        if Path("spellbook.yaml").is_file():
+            click.echo(
+                "No instances found here (this folder is itself an instance; "
+                "run list-instances from its parent)."
+            )
+            return
         click.echo("No instances found.")
-        click.echo("Create one with: docker run --rm -v $(pwd):/content ghcr.io/gocortexio/spellbook:latest init <name>")
+        click.echo('Create one with: docker run --rm -v "$PWD":/content ghcr.io/gocortexio/spellbook init <name>')
         return
 
     click.echo(f"Found {len(instances)} instance(s):\n")
@@ -1040,13 +1583,16 @@ def list_packs(config):
                 metadata = builder.read_pack_metadata(pack)
             except UnreadablePackMetadata as error:
                 # Listing is read-only, so one bad pack must not hide the rest.
-                click.echo(f"  {pack}: [ERROR] {error}")
+                click.echo(f"  {pack}: [ERROR] {metadata_error_shown(error)}")
                 continue
-            version = metadata.get("currentVersion", "unknown")
-            description = metadata.get("description", "")[:50]
+            version = metadata.get("currentVersion") or "unknown"
+            # null, or a non-string, is not a description to cut short.
+            description = metadata.get("description")
+            description = description if isinstance(description, str) else ""
             click.echo(f"  - {pack} (v{version})")
             if description:
-                click.echo(f"    {description}...")
+                shown = description if len(description) <= 50 else f"{description[:50]}..."
+                click.echo(f"    {shown}")
     else:
         click.echo("No packs found.")
 
@@ -1054,7 +1600,7 @@ def list_packs(config):
         click.echo("")
         click.echo("Sample pack(s), excluded from bulk build and validation:\n")
         for pack in sample_packs:
-            click.echo(f"  - {pack} (build directly with: build {pack})")
+            click.echo(f"  - {pack} (build directly with: spellbook build {pack})")
 
 
 @cli.command()
@@ -1078,8 +1624,9 @@ def list_packs(config):
     default=False,
     envvar="SPELLBOOK_VERBOSE",
     help="Show what is otherwise left out: the temporary git repository being "
-         "set up, and demisto-sdk's pull-request summary when it passed. Also "
-         "SPELLBOOK_VERBOSE=1."
+         "set up, demisto-sdk's known chatter (such as its repeated \"Could not "
+         "get repository properties\" line), and its pull-request summary when "
+         "it passed. Also SPELLBOOK_VERBOSE=1."
 )
 @click.option(
     "--config",
@@ -1094,6 +1641,10 @@ def build(pack_name, build_all, validate, verbose, config):
     all discovered packs. The version is read from pack_metadata.json.
     """
     click.echo(f"Spellbook v{__version__}")
+    # A name given with --all was ignored, and every pack was built.
+    if pack_name and build_all:
+        click.echo("[ERROR] Give a pack name or --all, not both")
+        sys.exit(1)
     check_environment(config)
     builder = PackBuilder(config)
 
@@ -1101,13 +1652,10 @@ def build(pack_name, build_all, validate, verbose, config):
         packs = builder.discover_packs()
         if not packs:
             fail_no_packs(builder)
-        if validate:
-            for pack in packs:
-                run_xsiam_validation(builder.packs_dir, pack)
-        try:
-            results = builder.build_all_packs(validate=validate, verbose=verbose)
-        except UnreadablePackMetadata as error:
-            abort_on_unreadable_metadata(error)
+        results = builder.build_all_packs(
+            validate=validate, verbose=verbose,
+            pack_checks=build_checks(builder.packs_dir, config) if validate else None,
+        )
         success = sum(1 for r in results.values() if r is not None)
         failed = len(results) - success
         click.echo(f"\nBuild complete: {success} succeeded, {failed} failed")
@@ -1122,19 +1670,19 @@ def build(pack_name, build_all, validate, verbose, config):
             sys.exit(1)
     elif pack_name:
         builder.validate_pack_exists(pack_name)
-        if validate:
-            run_xsiam_validation(builder.packs_dir, pack_name)
-        try:
-            result = builder.build_pack(pack_name, validate=validate, verbose=verbose)
-        except UnreadablePackMetadata as error:
-            abort_on_unreadable_metadata(error)
-        if result:
-            click.echo(f"\nBuild successful: {result}")
+        result = builder.build_pack(
+            pack_name, validate=validate, verbose=verbose,
+            pack_checks=build_checks(builder.packs_dir, config) if validate else None,
+        )
+        if result is NO_ZIP:
+            pass  # build_pack has said it built the pack without a zip
+        elif result:
+            click.echo(f"\nBuild successful: {display_path(result)}")
         else:
-            click.echo("\nBuild failed")
+            # build_pack has said why, in a [FAIL] line.
             sys.exit(1)
     else:
-        click.echo("Please specify a pack name or use --all")
+        click.echo("[ERROR] Give a pack name, or --all to build every pack")
         sys.exit(1)
 
 
@@ -1160,14 +1708,36 @@ def build(pack_name, build_all, validate, verbose, config):
     default=False,
     envvar="SPELLBOOK_VERBOSE",
     help="Show what is otherwise left out: the temporary git repository being "
-         "set up, and demisto-sdk's pull-request summary when it passed. Also "
-         "SPELLBOOK_VERBOSE=1."
+         "set up, demisto-sdk's known chatter (such as its repeated \"Could not "
+         "get repository properties\" line), and its pull-request summary when "
+         "it passed. Also SPELLBOOK_VERBOSE=1."
 )
 def validate(pack_name, config, as_json, verbose):
-    """Validate a content pack using demisto-sdk and XSIAM checks."""
-    check_environment(config)
-    builder = PackBuilder(config)
-    builder.validate_pack_exists(pack_name)
+    """Validate one pack with demisto-sdk and XSIAM checks.
+
+    It runs ruff lint and format, the pack's unit tests (this runs its test
+    code), demisto-sdk, and spellbook's own checks.
+    """
+    if as_json:
+        # A refusal before validation starts - no configuration, no such
+        # pack - printed prose on stdout, where a caller parsing it found no
+        # JSON at all. The prose goes to stderr with the rest, and stdout
+        # still carries one document.
+        refusal = io.StringIO()
+        try:
+            with contextlib.redirect_stdout(refusal):
+                check_environment(config)
+                builder = PackBuilder(config)
+                builder.validate_pack_exists(pack_name)
+        except SystemExit:
+            click.echo(refusal.getvalue(), nl=False, err=True)
+            click.echo(json.dumps(not_started_document(pack_name, refusal.getvalue()), indent=2))
+            sys.exit(1)
+        click.echo(refusal.getvalue(), nl=False, err=True)
+    else:
+        check_environment(config)
+        builder = PackBuilder(config)
+        builder.validate_pack_exists(pack_name)
     
     # With --json, stdout must carry exactly one parseable document. Routing
     # each click.echo individually does not hold: demisto-sdk writes its own
@@ -1204,13 +1774,16 @@ def validate(pack_name, config, as_json, verbose):
         # Every failure in those stages is a finding, so the payload never
         # names a failed stage with nothing in `issues` to say why.
         issues = builder.last_stage_issues + xsiam_issues
+        skipped_stages = list(builder.last_skipped_stages)
         click.echo(json.dumps({
             "pack": pack_name,
             "passed": passed,
             # demisto-sdk's own verdict, as the name says. It was the whole
             # of validate_pack, so a lint failure read as an SDK failure.
-            "sdk_passed": "demisto-sdk" not in failed_stages,
+            # Not a pass when validation.enabled: false meant it never ran.
+            "sdk_passed": "demisto-sdk" not in failed_stages + skipped_stages,
             "failed_stages": failed_stages,
+            "skipped_stages": skipped_stages,
             "issue_count": len(issues),
             "error_count": len([i for i in issues if i.severity == "error"]),
             "issues": [i.as_dict() for i in issues],
@@ -1224,11 +1797,50 @@ def validate(pack_name, config, as_json, verbose):
         click.echo(xsiam_validator.format_issues(xsiam_issues))
         click.echo("")
 
-    if passed:
+    if passed and builder.last_skipped_stages:
+        # validation.enabled: false - nothing but spellbook's own checks ran.
+        click.echo(
+            "[WARN] Validation incomplete: spellbook's own checks passed; "
+            "demisto-sdk, lint and unit tests did not run"
+        )
+    elif passed:
         click.echo("[PASS] Validation passed")
     else:
         click.echo("[FAIL] Validation failed")
         sys.exit(1)
+
+
+def not_started_document(pack_name: str, refusal: str) -> dict:
+    """validate --json's document for a run refused before anything was checked.
+
+    The refusal's [ERROR] line is the finding's message, and the lines after
+    it, which say what to do, its fix, one per line: joined with spaces,
+    a docker run example ran on into the sentence after it. failed_stages
+    is ["setup"], and sdk_passed is false: demisto-sdk never ran.
+    """
+    lines = [line.strip() for line in refusal.splitlines()]
+    lines = [line for line in lines if line]
+    first = next((line for line in lines if line.startswith("[ERROR] ")), "")
+    issue = ValidationIssue(
+        rule_name="validate_not_started",
+        severity="error",
+        file_path=pack_name,
+        message=first.removeprefix("[ERROR] ") or "validate could not start",
+        consequence="validate stopped before checking anything, so the pack is unvalidated",
+        remediation="\n".join(line for line in lines if line != first) or "see stderr",
+    )
+    return {
+        "pack": pack_name,
+        "passed": False,
+        "sdk_passed": False,
+        "failed_stages": ["setup"],
+        # The same keys as every other validate --json document, so a caller
+        # reading skipped_stages does not fail on a refusal alone.
+        "skipped_stages": [],
+        "issue_count": 1,
+        "error_count": 1,
+        "issues": [issue.as_dict()],
+    }
 
 
 @cli.command("validate-all")
@@ -1245,24 +1857,33 @@ def validate(pack_name, config, as_json, verbose):
     default=False,
     envvar="SPELLBOOK_VERBOSE",
     help="Show what is otherwise left out: the temporary git repository being "
-         "set up, and demisto-sdk's pull-request summary when it passed. Also "
-         "SPELLBOOK_VERBOSE=1."
+         "set up, demisto-sdk's known chatter (such as its repeated \"Could not "
+         "get repository properties\" line), and its pull-request summary when "
+         "it passed. Also SPELLBOOK_VERBOSE=1."
 )
 def validate_all(config, verbose):
-    """Validate all discovered content packs using demisto-sdk and XSIAM checks."""
+    """Validate every pack with demisto-sdk and XSIAM checks.
+
+    For each discovered content pack it runs ruff lint and format, the
+    pack's unit tests (this runs their test code), demisto-sdk, and
+    spellbook's own checks.
+    """
     check_environment(config)
     builder = PackBuilder(config)
     packs = builder.discover_packs()
 
     if not packs:
-        fail_no_packs(builder)
+        fail_no_packs(builder, "validate")
 
     xsiam_validator = XSIAMValidator(builder.packs_dir)
     failed = []
+    skipped = []
     
     for pack in packs:
         click.echo(f"Validating {pack}...")
         sdk_passed = builder.validate_pack(pack, verbose=verbose)
+        if builder.last_skipped_stages:
+            skipped.append(pack)
         
         xsiam_issues = xsiam_validator.validate_pack(pack)
         xsiam_errors = [i for i in xsiam_issues if i.severity == "error"]
@@ -1270,14 +1891,30 @@ def validate_all(config, verbose):
         if xsiam_issues:
             click.echo(xsiam_validator.format_issues(xsiam_issues))
         
+        # The pack's own verdict. The stage line above it is only
+        # demisto-sdk's, and read as the pack passing when spellbook's own
+        # checks then failed it.
         if not sdk_passed or xsiam_errors:
             failed.append(pack)
+            click.echo(f"[FAIL] {pack}")
+        elif builder.last_skipped_stages:
+            # validation.enabled: false - no pass for stages that never ran.
+            click.echo(f"[WARN] {pack}: validation incomplete")
+        else:
+            click.echo(f"[PASS] {pack}")
 
     if failed:
         click.echo(f"\n[FAIL] Validation failed for: {', '.join(failed)}")
         sys.exit(1)
+    elif skipped:
+        click.echo(
+            f"\n[WARN] Validation incomplete for: {', '.join(skipped)}; "
+            f"spellbook's own checks passed, and demisto-sdk, lint and unit "
+            f"tests did not run"
+        )
     else:
-        click.echo(f"\n[PASS] All {len(packs)} packs validated")
+        validated = "1 pack" if len(packs) == 1 else f"All {len(packs)} packs"
+        click.echo(f"\n[PASS] {validated} validated")
 
 
 @cli.command("format")
@@ -1299,9 +1936,9 @@ def format_pack(pack_name, config):
     of 88 where the pipeline uses 130, so it reformats files validate had
     already accepted and makes them fail.
 
-    This is the only command that edits pack files. It applies the formatter
-    only; lint findings are left alone, since fixing those is a judgement
-    call.
+    It changes only the formatting of the pack's Python files, and only
+    when run by name. Lint findings are left alone, since fixing those is a
+    judgement call.
     """
     check_environment(config)
     builder = PackBuilder(config)
@@ -1343,8 +1980,8 @@ def format_pack(pack_name, config):
     "--force",
     is_flag=True,
     default=False,
-    help="Scaffold over a pack that already exists, replacing its metadata "
-         "and README."
+    help="Scaffold over a pack that already exists, replacing its "
+         "pack_metadata.json and README.md. Its other files are kept."
 )
 @click.option(
     "--config",
@@ -1358,7 +1995,22 @@ def create(pack_name, description, author, template, no_author_image, force, con
     Scaffolds a placeholder Author_image.png at the pack root by default; use
     --no-author-image to skip it, or replace the file with your own branding.
     """
+    # Like every other pack command: with no spellbook.yaml, create wrote
+    # Packs/<name> with an empty author into whatever folder it was run in.
+    # Packs/ itself is not required: create makes it.
+    check_environment(config, require_packs=False)
+    if content_mount_missing():
+        refuse_unmounted(f"create {pack_name}")
     template_gen = PackTemplate(config)
+    # What --force is about to replace, so the run can say so.
+    existing = template_gen.packs_dir / pack_name
+    replacing = (
+        force and pack_name_problem(pack_name) is None
+        and (existing / "pack_metadata.json").is_file()
+    )
+    if replacing:
+        was_version = pack_current_version(existing) or "unreadable"
+        old_notes = sorted(n.name for n in (existing / "ReleaseNotes").glob("*.md"))
     try:
         pack_path = template_gen.create_from_template(
             template,
@@ -1368,6 +2020,11 @@ def create(pack_name, description, author, template, no_author_image, force, con
             include_author_image=not no_author_image,
             force=force,
         )
+    except ValueError as error:
+        # A name that is empty, a path, or no valid git tag; or one that
+        # leaves Packs/. Refused before anything is written.
+        click.echo(f"[ERROR] {error}")
+        sys.exit(1)
     except PackAlreadyExists as error:
         click.echo("")
         click.echo(f"[ERROR] {error}")
@@ -1380,7 +2037,36 @@ def create(pack_name, description, author, template, no_author_image, force, con
         click.echo("  Pass --force if replacing the pack is what you intend.")
         click.echo("")
         sys.exit(1)
-    click.echo(f"[OK] Created pack at: {pack_path}")
+    click.echo(f"[OK] Created pack: {display_path(pack_path)}")
+    if replacing:
+        # A pack still at 1.0.0 read "(was 1.0.0, now 1.0.0)".
+        version_change = (
+            "version still 1.0.0" if was_version == "1.0.0"
+            else f"was {was_version}, now 1.0.0"
+        )
+        click.echo(
+            f"[WARN] {pack_name}: --force replaced pack_metadata.json "
+            f"({version_change}) and README.md; its other files were kept"
+        )
+        if old_notes:
+            click.echo(f"[WARN]   ReleaseNotes/ still holds {', '.join(old_notes)}")
+    try:
+        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        metadata = {}
+    if not metadata.get("author"):
+        click.echo(
+            f"[WARN] {pack_name}: no author configured - pack_metadata.json author "
+            f"is empty; pass --author or set defaults.author in spellbook.yaml"
+        )
+    if not metadata.get("categories"):
+        # The scaffold leaves it empty on purpose, as the author's decision,
+        # and validate fails until it is made.
+        click.echo(
+            f"[INFO] {pack_name}: categories is empty - validate fails until it "
+            f"is set; set it in pack_metadata.json, or set defaults.categories in "
+            f"spellbook.yaml"
+        )
 
 
 @cli.command()
@@ -1393,11 +2079,18 @@ def create(pack_name, description, author, template, no_author_image, force, con
 )
 def version(pack_name, config):
     """Show version information for a pack."""
+    check_environment(config)
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
     vm = VersionManager()
 
-    metadata = builder.read_pack_metadata(pack_name)
+    try:
+        metadata = builder.read_pack_metadata(pack_name)
+    except UnreadablePackMetadata as error:
+        # Read-only, so a plain refusal: nothing here would have written.
+        click.echo(f"[ERROR] {metadata_error_shown(error)}")
+        click.echo("        Fix the JSON, then run the command again.")
+        sys.exit(1)
     current = metadata.get("currentVersion", "unknown")
 
     click.echo(f"Pack: {pack_name}")
@@ -1405,11 +2098,25 @@ def version(pack_name, config):
 
     if vm.is_git_repository():
         latest_tag_version = vm.get_latest_version(pack_name)
-        if latest_tag_version != vm.DEFAULT_VERSION or vm.get_git_tags():
+        # Only a tag of this pack's: any other pack's tag used to print
+        # <pack>-v1.0.0, a tag that does not exist.
+        if any(vm.parse_tag(t, pack_name) for t in vm.get_git_tags()):
             latest_tag = f"{pack_name}-v{latest_tag_version}"
             click.echo(f"  Latest tag: {latest_tag}")
         else:
             click.echo("  Latest tag: (none)")
+    else:
+        # git refusing the repository for its owner dropped this line
+        # without a word, as if there were no repository.
+        try:
+            refusal = subprocess.run(
+                ["git", "rev-parse", "--git-dir"], capture_output=True, text=True
+            ).stderr.strip()
+        except FileNotFoundError:
+            refusal = ""
+        if "dubious ownership" in refusal:
+            reason = refusal.splitlines()[0].removeprefix("fatal: ")
+            click.echo(f"  Latest tag: (unknown: git refused to read the repository - {reason})")
 
 
 @cli.command()
@@ -1420,13 +2127,16 @@ def version(pack_name, config):
     "-t",
     is_flag=True,
     default=False,
-    help="Create a Git tag for the new version."
+    help="Commit the new version and create a Git tag for it. Needs -m "
+         "unless ReleaseNotes/<version>.md is already written."
 )
 @click.option(
     "--message",
     "-m",
     default=None,
-    help="Custom commit message (requires --tag)."
+    help="With --tag: the release note, commit message and README history "
+         "entry. --tag needs it unless ReleaseNotes/<version>.md is already "
+         "written."
 )
 @click.option(
     "--config",
@@ -1439,6 +2149,8 @@ def set_version(pack_name, new_version, tag, message, config):
     
     Accepts version with or without 'v' prefix (e.g., 2.0.0 or v2.0.0).
     Use --tag to stage all pack files, commit, and create a Git tag.
+    --tag refuses to commit a placeholder release note: give -m, or write
+    the note first.
     """
     clean_version = normalise_version(new_version)
     
@@ -1448,8 +2160,8 @@ def set_version(pack_name, new_version, tag, message, config):
         click.echo("  Version must match format X.Y.Z where X, Y, Z are integers.")
         click.echo("")
         click.echo("  Examples:")
-        click.echo("    python spellbook.py set-version MyPack 2.0.0")
-        click.echo("    python spellbook.py set-version MyPack v2.0.0")
+        click.echo("    spellbook set-version MyPack 2.0.0")
+        click.echo("    spellbook set-version MyPack v2.0.0")
         click.echo("")
         sys.exit(1)
     
@@ -1459,31 +2171,46 @@ def set_version(pack_name, new_version, tag, message, config):
         click.echo("  The --message flag is only valid when creating a Git commit.")
         click.echo("")
         click.echo("  Usage:")
-        click.echo("    python spellbook.py set-version MyPack 2.0.0 --tag --message \"Your message\"")
+        click.echo("    spellbook set-version MyPack 2.0.0 --tag --message \"Your message\"")
         click.echo("")
         sys.exit(1)
     
+    # Before anything else reads the instance: with no spellbook.yaml or no
+    # mount, the pack-not-found message named neither.
+    check_environment(config)
+
     if tag:
         check_git_repository("set-version")
-        check_git_identity("set-version", pack_name)
+        check_git_identity(
+            "set-version", pack_name, clean_version, tag_options("", message, config)
+        )
 
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
+    pack_path = builder.get_pack_path(pack_name)
+    if tag:
+        refuse_existing_tag(pack_name, clean_version)
+        refuse_placeholder_release_note(
+            pack_name, clean_version, pack_path, message,
+            f'spellbook set-version {pack_name} {clean_version} {tag_options("", None, config)}',
+        )
+    note = release_note_file(pack_path, clean_version)
+    written = [pack_path / "pack_metadata.json"] + ([] if note.exists() else [note])
     try:
         builder.update_pack_version(pack_name, clean_version)
     except UnreadablePackMetadata as error:
         abort_on_unreadable_metadata(error)
     click.echo(f"[OK] Set {pack_name} version to {clean_version}")
 
-    pack_path = builder.get_pack_path(pack_name)
     create_release_notes(pack_name, clean_version, pack_path, message, tag)
 
     run_xsiam_validation(builder.packs_dir, pack_name)
 
     if tag:
         commit_message = message if message else f"{pack_name} v{clean_version}"
-        update_version_history(pack_name, pack_path, clean_version, commit_message)
-        create_pack_tag(pack_name, clean_version, pack_path, "set-version", message)
+        if update_version_history(pack_name, pack_path, clean_version, commit_message):
+            written.append(pack_path / "README.md")
+        create_pack_tag(pack_name, clean_version, pack_path, "set-version", message, written)
 
 
 @cli.command("bump-version")
@@ -1503,21 +2230,24 @@ def set_version(pack_name, new_version, tag, message, config):
 @click.option(
     "--revision",
     is_flag=True,
-    default=True,
-    help="Increment revision version (0.0.x). Default."
+    default=False,
+    help="Increment revision version (0.0.x). The default when no level is given."
 )
 @click.option(
     "--tag",
     "-t",
     is_flag=True,
     default=False,
-    help="Create a Git tag for the new version."
+    help="Commit the new version and create a Git tag for it. Needs -m "
+         "unless ReleaseNotes/<version>.md is already written."
 )
 @click.option(
     "--message",
     "-m",
     default=None,
-    help="Custom commit message (requires --tag)."
+    help="With --tag: the release note, commit message and README history "
+         "entry. --tag needs it unless ReleaseNotes/<version>.md is already "
+         "written."
 )
 @click.option(
     "--config",
@@ -1532,7 +2262,8 @@ def bump_version(pack_name, major, minor, revision, tag, message, config):
     and writes the new version back. Also creates a ReleaseNotes file
     for the new version.
 
-    Use --tag to also create a Git tag for the new version.
+    Use --tag to also create a Git tag for the new version. --tag refuses
+    to commit a placeholder release note: give -m, or write the note first.
 
     With --tag, the pack README's version history is updated too, but only
     if it carries the spellbook:version-history marker block that `create`
@@ -1545,13 +2276,26 @@ def bump_version(pack_name, major, minor, revision, tag, message, config):
         click.echo("  The --message flag is only valid when creating a Git commit.")
         click.echo("")
         click.echo("  Usage:")
-        click.echo("    python spellbook.py bump-version MyPack --tag --message \"Your message\"")
+        click.echo("    spellbook bump-version MyPack --tag --message \"Your message\"")
         click.echo("")
         sys.exit(1)
     
+    # --major --minor bumped major and said nothing about the other flag.
+    if sum((major, minor, revision)) > 1:
+        click.echo("[ERROR] Give one of --major, --minor or --revision, not more than one")
+        click.echo("")
+        click.echo("  No files were changed.")
+        click.echo("")
+        sys.exit(1)
+
+    check_environment(config)
+
     if tag:
         check_git_repository("bump-version")
-        check_git_identity("bump-version", pack_name)
+        given_level = "--major" if major else "--minor" if minor else ""
+        check_git_identity(
+            "bump-version", pack_name, options=tag_options(given_level, message, config)
+        )
 
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
@@ -1567,43 +2311,77 @@ def bump_version(pack_name, major, minor, revision, tag, message, config):
         metadata = builder.read_pack_metadata(pack_name)
     except UnreadablePackMetadata as error:
         abort_on_unreadable_metadata(error)
-    metadata_version = metadata.get("currentVersion", "1.0.0")
+    raw_version = metadata.get("currentVersion")
+    # Where the version bumped from came from, when it is not simply
+    # pack_metadata.json's currentVersion: the [OK] line says so.
+    base_note = ""
+    if raw_version in (None, ""):
+        raw_version = VersionManager.DEFAULT_VERSION
+        base_note = (
+            f" (pack_metadata.json has no currentVersion, so "
+            f"{VersionManager.DEFAULT_VERSION} was assumed)"
+        )
+    # A version that is not X.Y.Z used to be "incremented" to 1.0.0 and
+    # written with an [OK], so a --minor bump of 2.1 moved the pack backwards.
+    # A leading v is stripped, as set-version strips it.
+    metadata_version = normalise_version(str(raw_version))
+    if not validate_version_format(metadata_version):
+        refuse_unbumpable_version(pack_name, raw_version, config)
 
+    current_version = metadata_version
     if tag:
         tag_version = builder.version_manager.get_latest_version(pack_name)
         has_pack_tags = any(
             builder.version_manager.parse_tag(t, pack_name)
             for t in builder.version_manager.get_git_tags()
         )
-        if has_pack_tags:
-            current_version = max(
-                [metadata_version, tag_version],
-                key=lambda v: builder.version_manager._version_tuple(v)
+        if has_pack_tags and (
+            builder.version_manager._version_tuple(tag_version)
+            > builder.version_manager._version_tuple(metadata_version)
+        ):
+            current_version = tag_version
+            base_note = (
+                f" (tag {pack_name}-v{tag_version}, ahead of "
+                f"pack_metadata.json's {metadata_version})"
             )
-        else:
-            current_version = metadata_version
-    else:
-        current_version = metadata_version
 
     new_version = builder.version_manager.increment_version(
         current_version, increment_type
     )
 
+    pack_path = builder.get_pack_path(pack_name)
+    if tag:
+        refuse_existing_tag(pack_name, new_version)
+        level = f"--{increment_type}" if (major or minor) else ""
+        refuse_placeholder_release_note(
+            pack_name, new_version, pack_path, message,
+            f'spellbook bump-version {pack_name} {tag_options(level, None, config)}',
+        )
+    note = release_note_file(pack_path, new_version)
+    written = [pack_path / "pack_metadata.json"] + ([] if note.exists() else [note])
     try:
         builder.update_pack_version(pack_name, new_version)
     except UnreadablePackMetadata as error:
         abort_on_unreadable_metadata(error)
-    click.echo(f"[OK] Bumped {pack_name} from {current_version} to {new_version}")
+    except OSError as error:
+        abort_on_os_error(error, "write", "Nothing was written.")
+    click.echo(f"[OK] Bumped {pack_name} from {current_version}{base_note} to {new_version}")
 
-    pack_path = builder.get_pack_path(pack_name)
-    create_release_notes(pack_name, new_version, pack_path, message, tag)
+    try:
+        create_release_notes(pack_name, new_version, pack_path, message, tag)
+    except OSError as error:
+        abort_on_os_error(
+            error, "write",
+            f"pack_metadata.json already says {new_version}; no release notes were written.",
+        )
 
     run_xsiam_validation(builder.packs_dir, pack_name)
 
     if tag:
         commit_message = message if message else f"{pack_name} v{new_version}"
-        update_version_history(pack_name, pack_path, new_version, commit_message)
-        create_pack_tag(pack_name, new_version, pack_path, "bump-version", message)
+        if update_version_history(pack_name, pack_path, new_version, commit_message):
+            written.append(pack_path / "README.md")
+        create_pack_tag(pack_name, new_version, pack_path, "bump-version", message, written)
 
 
 @cli.command("rename-content")
@@ -1615,21 +2393,22 @@ def bump_version(pack_name, major, minor, revision, tag, message, config):
     help="Path to configuration file."
 )
 def rename_content(pack_name, config):
-    """Rename all content items to match the pack name.
+    """Disabled: print the manual steps to rename content.
 
-    Use this after copying content from another pack to fix naming
-    mismatches. This command renames folders, files, and internal
-    IDs in ModelingRules, ParsingRules, and CorrelationRules.
+    Renaming content copied from another pack to match this pack's name is
+    disabled in this release, and nothing is renamed. The command prints
+    the steps to do it by hand and exits 1.
     """
-    click.echo("[INFO] The rename-content command is temporarily unavailable.")
+    # Exited 0 under an [INFO] for every input, so `rename-content X && ...`
+    # carried on as if the rename had happened.
+    click.echo("[ERROR] rename-content is disabled in this release: nothing was renamed")
     click.echo("")
-    click.echo("This command is being improved to handle additional edge cases.")
-    click.echo("For now, please rename content items manually:")
+    click.echo("To rename content items to match the pack name by hand:")
     click.echo("  1. Rename folders and files to match the pack name")
     click.echo("  2. Update id, name, rules, and schema/samples fields in YAML files")
     click.echo("  3. Update vendor, product, and target_dataset in XIF files")
     click.echo("  4. Update dataset references in correlation rule XQL queries")
-    sys.exit(0)
+    sys.exit(1)
 
 
 def marketplace_preflight(
@@ -1638,14 +2417,11 @@ def marketplace_preflight(
     """Warn about content the upload's target marketplace will leave out.
 
     demisto-sdk filters a pack's content by marketplace at upload time and
-    says nothing about it. Two checks: the pack's own marketplaces against
-    the target, and every item whose effective marketplaces lack it.
-
-    Both read the pack's marketplaces as demisto-sdk resolves them: a missing
-    or empty list is its default, [xsoar, marketplacev2]. The pack-level check
-    used to take either for a mismatch with every target, so it warned about,
-    and under --strict-marketplace refused, an --xsiam upload that dropped
-    nothing, beside an item check that found nothing to drop.
+    says nothing about it. check_marketplace_drops names the pack's own
+    marketplaces lacking the target, with the items that inherit them, in
+    one finding on pack_metadata.json, and every item whose own list lacks
+    it. The pack-level mismatch used to be a block of its own before that
+    finding, untagged after its first line, giving the same fix twice.
 
     Args:
         pack_path: The pack directory.
@@ -1656,46 +2432,12 @@ def marketplace_preflight(
     Returns:
         False when strict and anything was reported, so upload must refuse.
     """
-    pack_name = pack_path.name
     level = "ERROR" if strict else "WARN"
-    metadata_path = pack_path / "pack_metadata.json"
-    resolved = _pack_marketplaces(pack_path)
-    if resolved is None and metadata_path.exists():
-        click.echo(
-            f"[WARN] Could not read {metadata_path} for marketplace pre-flight check: "
-            f"it cannot be read as a JSON object"
-        )
-
-    mismatched = resolved is not None and target not in resolved[0]
-    if mismatched:
-        pack_marketplaces, defaulted = resolved
-        if defaulted:
-            detail = (
-                f"pack_metadata.json names no marketplaces, so demisto-sdk's default "
-                f"[{', '.join(pack_marketplaces)}] applies, which does not include '{target}'"
-            )
-        else:
-            detail = f"marketplaces={pack_marketplaces} does not include '{target}'"
-        click.echo(
-            f"[{level}] Marketplace mismatch: pack '{pack_name}' {detail} (required by {flag_name})."
-        )
-        click.echo(
-            f"        demisto-sdk will silently filter content not tagged for '{target}' at upload time."
-        )
-        if defaulted:
-            click.echo(
-                f"        Give {metadata_path} a 'marketplaces' array that includes \"{target}\" before uploading."
-            )
-        else:
-            click.echo(
-                f"        Add \"{target}\" to the 'marketplaces' array in {metadata_path} before uploading."
-            )
-
-    dropped = check_marketplace_drops(pack_path, target, strict=strict)
+    dropped = check_marketplace_drops(pack_path, target, strict=strict, flag_name=flag_name)
     for issue in dropped:
         for line in render_issue(issue, level):
             click.echo(line)
-    return not (strict and (mismatched or dropped))
+    return not (strict and dropped)
 
 
 @cli.command()
@@ -1758,6 +2500,7 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
 
     With neither --platform nor --xsiam, upload behaves as --platform.
 
+    \b
     Required environment variables:
       DEMISTO_BASE_URL - Your instance URL
       DEMISTO_API_KEY  - API key with Instance Administrator role
@@ -1776,17 +2519,10 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
         click.echo("[INFO] Neither --platform nor --xsiam given: uploading to Cortex Platform, "
                    "as --platform does (pass --xsiam for a legacy XSIAM tenant)")
 
-    base_url = os.environ.get("DEMISTO_BASE_URL")
-    api_key = os.environ.get("DEMISTO_API_KEY")
-    xsiam_auth_id = os.environ.get("XSIAM_AUTH_ID")
+    env_vars = upload_variables()
+    base_url = env_vars[0][2]
 
-    env_vars = [
-        ("DEMISTO_BASE_URL", base_url),
-        ("DEMISTO_API_KEY", api_key),
-        ("XSIAM_AUTH_ID", xsiam_auth_id),
-    ]
-
-    missing = [name for name, value in env_vars if not value]
+    missing = [name for name, _source, value in env_vars if not value]
 
     if missing:
         click.echo("")
@@ -1794,82 +2530,129 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
         click.echo("")
         click.echo("  Variable           Status")
         click.echo("  ----------------   ------")
-        for name, value in env_vars:
+        for name, source, value in env_vars:
             status = "[OK] set" if value else "[MISSING]"
+            if value and source != name:
+                status += f" ({source})"
             click.echo(f"  {name:<18} {status}")
         click.echo("")
-        click.echo("Example Docker command:")
+        # Export, then pass each through with a bare -e NAME, as README does,
+        # so no secret lands in the command line or shell history.
+        click.echo("Example: export the three in your shell, then pass them through by name:")
         click.echo("")
-        click.echo('  docker run --rm -v $(pwd):/content \\')
-        click.echo('    -e DEMISTO_BASE_URL="https://your-instance.xdr.paloaltonetworks.com" \\')
-        click.echo('    -e DEMISTO_API_KEY="your-api-key" \\')
-        click.echo('    -e XSIAM_AUTH_ID="your-auth-id" \\')
+        click.echo("  export DEMISTO_BASE_URL=... DEMISTO_API_KEY=... XSIAM_AUTH_ID=...")
+        click.echo('  docker run --rm -v "$PWD":/content \\')
+        click.echo("    -e DEMISTO_BASE_URL -e DEMISTO_API_KEY -e XSIAM_AUTH_ID \\")
         click.echo(f'    ghcr.io/gocortexio/spellbook upload Packs/MyPack {"--xsiam" if xsiam else "--platform"}')
         click.echo("")
         click.echo("Or use an env file:")
         click.echo("")
-        click.echo("  docker run --rm -v $(pwd):/content --env-file .env \\")
-        click.echo("    ghcr.io/gocortexio/spellbook upload Packs/MyPack")
+        click.echo('  docker run --rm -v "$PWD":/content --env-file .env \\')
+        click.echo(f'    ghcr.io/gocortexio/spellbook upload Packs/MyPack {"--xsiam" if xsiam else "--platform"}')
         click.echo("")
         sys.exit(1)
 
-    builder = PackBuilder(config)
+    if config != "spellbook.yaml" and not Path(config).exists():
+        # A -c naming no file - mistyped - was read as the default settings,
+        # so upload went ahead whenever the pack sat in ./Packs. Every other
+        # command refuses it, naming the path to check.
+        check_environment(config)
+
+    try:
+        builder = PackBuilder(config)
+    except InvalidConfig:
+        # Not YAML, a list, or a directory outside the instance: a traceback
+        # here, where every other command names it. check_environment does.
+        check_environment(config)
+        raise
 
     input_file = resolve_pack_argument(pack_path, builder.packs_dir)
 
     if not input_file.exists():
+        # With no spellbook.yaml - a mistyped -c, or no mount - "not found in
+        # /content/Packs" named neither cause. A path to a pack that exists
+        # keeps its own hint below, which names the -c to add.
+        if not Path(config).exists():
+            check_environment(config)
         click.echo(f"[ERROR] Pack not found: {pack_path}")
         click.echo("")
         click.echo(f"  Looked for a pack named '{pack_path}' in {builder.packs_dir}")
         click.echo(f"  and for a directory at '{pack_path}'")
         click.echo("")
-        click.echo("Usage: upload MyPack --platform")
-        click.echo("       upload Packs/MyPack --platform")
+        click.echo("Usage: spellbook upload MyPack --platform")
+        click.echo("       spellbook upload Packs/MyPack --platform")
         click.echo("")
         sys.exit(1)
 
     if not input_file.is_dir():
         click.echo(f"[ERROR] Pack path must be a directory: {pack_path}")
         click.echo("")
-        click.echo("Usage: upload Packs/MyPack --platform")
+        click.echo("Usage: spellbook upload Packs/MyPack --platform")
         click.echo("")
         click.echo("Note: Upload from pre-built zip files is not supported.")
         click.echo("Always upload from the pack directory.")
         sys.exit(1)
 
     pack_name = input_file.name
+    # The packs directory is inside itself, so it passed the check below as a
+    # pack named Packs: told to create Packs/README.md, and then handed to
+    # demisto-sdk, which found nothing to upload. The content directory, or
+    # any folder holding the packs directory, is no pack either, and was told
+    # to move into it. Only a packs directory that exists is held: run from
+    # inside a pack with no spellbook.yaml, the default Packs/ is looked for
+    # beneath the pack, which is then a pack outside it, not a content folder.
+    packs_dir = builder.packs_dir.resolve()
+    if input_file == packs_dir or (packs_dir.is_dir() and input_file in packs_dir.parents):
+        example = next(iter(builder.discover_packs()), "MyPack")
+        for line in render_issue(ValidationIssue(
+            rule_name="packs_directory_not_a_pack",
+            severity="error",
+            file_path=pack_path,
+            message=(
+                "this is the packs directory, not a pack" if input_file == packs_dir
+                else f"this holds the packs directory, "
+                     f"{display_path(builder.packs_dir)}, and is not a pack"
+            ),
+            consequence="upload sends one pack, and the folder that holds them is not one",
+            remediation=f"name one pack, for example: spellbook upload {example}",
+        ), "ERROR"):
+            click.echo(line)
+        sys.exit(1)
     try:
         input_file.relative_to(builder.packs_dir.resolve())
     except ValueError:
-        click.echo(f"[ERROR] Pack path '{pack_path}' is not inside the configured packs directory")
-        click.echo(f"        Packs directory: {builder.packs_dir}")
-        # The usual cause: a source checkout run from outside the content
-        # directory without -c, so the default spellbook.yaml - and Packs/ -
-        # were looked for in the working directory.
+        # Either a pack kept elsewhere in the content directory, or a source
+        # checkout run from outside the content directory without -c, so the
+        # default spellbook.yaml - and Packs/ - were looked for in the
+        # working directory. The second has a configuration of its own.
         own = next(
             (parent / "spellbook.yaml" for parent in input_file.parents
              if (parent / "spellbook.yaml").is_file()),
             None,
         )
         if own is not None and own.resolve() != Path(config).resolve():
-            click.echo(f"        The pack's content directory has its own configuration: "
-                       f"add -c {display_path(own)}")
-        click.echo("")
-        click.echo("Usage: upload Packs/MyPack --platform")
-        click.echo("       upload MyPack --platform -c <content directory>/spellbook.yaml")
+            fix = (f"add -c {display_path(own)}: the pack's content directory "
+                   f"has its own configuration")
+        else:
+            fix = (f"move the pack into {display_path(builder.packs_dir)}/, or pass -c "
+                   f"with the spellbook.yaml of the content directory that holds it")
+        for line in render_issue(ValidationIssue(
+            rule_name="pack_outside_packs_dir",
+            severity="error",
+            file_path=pack_path,
+            message=f"not inside the packs directory, {display_path(builder.packs_dir)}",
+            consequence=(
+                "upload takes a pack only from the packs directory its "
+                "configuration names, where validate and build read it too"
+            ),
+            remediation=fix,
+        ), "ERROR"):
+            click.echo(line)
         sys.exit(1)
-    mismatched = builder.check_content_naming(pack_name)
-    if mismatched:
-        click.echo(f"[WARN] Content naming mismatch: {pack_name} has items with different names")
-        for item in mismatched[:5]:
-            click.echo(f"  - {item}")
-        if len(mismatched) > 5:
-            click.echo(f"  ... and {len(mismatched) - 5} more")
-        click.echo("")
-        click.echo("This may cause upload to fail. Rename the mismatched items so that")
-        click.echo(f"folders, files, and internal id/name fields start with '{pack_name}',")
-        click.echo(f"then rebuild with: spellbook build {pack_name}")
-        click.echo("")
+    # A correlation rule not named for the pack is validation's
+    # xsiam_filename_pack_prefix warning, counted with the others below. Its
+    # own untagged block here said "This may cause upload to fail" before an
+    # upload that worked, and advised a rebuild that upload does not read.
 
     # A modelling rule schema that is present but unreadable used to reach
     # demisto-sdk and abort mid-upload as an unhandled traceback naming no
@@ -1878,11 +2661,12 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
     if schema_issues:
         click.echo("")
         for issue in schema_issues:
-            click.echo(f"[ERROR] {issue.file_path}: {issue.message}")
+            for line in render_issue(issue, "ERROR"):
+                click.echo(line)
         click.echo("")
         click.echo(f"[ERROR] {pack_name}: modelling rule schema is not usable, "
                    f"refusing to upload")
-        click.echo(f"        Fix the schema, then: {validate_command(pack_name, config)}")
+        click.echo(f"        Fix each finding above, then: {validate_command(pack_name, config)}")
         click.echo("")
         sys.exit(1)
 
@@ -1894,11 +2678,12 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
     if activation_issues:
         click.echo("")
         for issue in activation_issues:
-            click.echo(f"[ERROR] {issue.file_path}: {issue.message}")
+            for line in render_issue(issue, "ERROR"):
+                click.echo(line)
         click.echo("")
         click.echo(f"[ERROR] {pack_name}: modelling rules cannot all activate, "
                    f"refusing to upload")
-        click.echo(f"        Fix the layout, then: {validate_command(pack_name, config)}")
+        click.echo(f"        Fix each finding above, then: {validate_command(pack_name, config)}")
         click.echo("")
         sys.exit(1)
 
@@ -1924,17 +2709,28 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
 
     # What the upload will lack or lose. Not validation, so --skip-validation
     # does not skip it; and before the tenant is contacted or a temporary
-    # repository made, so a refusal here leaves neither. Both checks report
-    # before either refuses, so one run names everything to fix.
+    # repository made, so a refusal here leaves neither. Every check reports
+    # before any refuses, so one run names everything to fix.
+    metadata_issues = check_pack_metadata(input_file)
+    for issue in metadata_issues:
+        for line in render_issue(issue, "ERROR"):
+            click.echo(line)
     file_issues = check_pack_files(input_file)
     for issue in file_issues:
         for line in render_issue(issue, "ERROR" if issue.severity == "error" else "WARN"):
             click.echo(line)
-    marketplace_ok = marketplace_preflight(
+    # Without readable metadata there is nothing to check marketplaces against.
+    marketplace_ok = bool(metadata_issues) or marketplace_preflight(
         input_file, "platform" if platform else "marketplacev2",
         "--platform" if platform else "--xsiam", strict_marketplace,
     )
     refused = False
+    if metadata_issues:
+        # demisto-sdk cannot dump the pack: it crashed mid-upload, after the
+        # tenant had been contacted.
+        click.echo("")
+        click.echo(f"[ERROR] {pack_name}: pack_metadata.json cannot be read, refusing to upload")
+        refused = True
     if any(issue.severity == "error" for issue in file_issues):
         # demisto-sdk fails every upload of a pack without a README, so the
         # tenant is not asked first.
@@ -1953,16 +2749,18 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
 
     # demisto-sdk reports every failure of its first call to the tenant -
     # swapped credentials included - as "Could not connect to the server".
-    # Make that call here first, so the refusal names its cause.
+    # Make that call here first, so the refusal names its cause. The closing
+    # line follows findings about the settings, made offline, and answers
+    # the tenant gave, as well as no route to it, so it claims none of them.
     if report_tenant_readiness(insecure) != "ok":
         click.echo("")
-        click.echo(f"[ERROR] {pack_name}: the tenant cannot be reached with these "
-                   f"settings, refusing to upload")
+        click.echo(f"[ERROR] {pack_name}: the tenant check above failed, refusing to upload")
         click.echo("")
         sys.exit(1)
 
+    native_errors = 0
     if not skip_validation:
-        run_xsiam_validation(
+        native_errors = run_xsiam_validation(
             input_file.parent, pack_name, summarise_warnings=not verbose, config=config
         )
 
@@ -1975,7 +2773,6 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
 
     if insecure:
         cmd.append("--insecure")
-        click.echo("[WARN] Certificate validation: disabled (--insecure)")
 
     if skip_validation:
         cmd.append(SDK_UPLOAD_SKIP_VALIDATION_FLAG)
@@ -1990,6 +2787,10 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
         shutil.rmtree(log_dir, ignore_errors=True)
         log_dir.mkdir(parents=True)
     except OSError:
+        # artifacts/ read-only, or artifacts/logs a file. Said, because the
+        # output is then shown in full, and a failure names no log folder.
+        click.echo(f"[WARN] {display_path(log_dir)} could not be created; "
+                   f"demisto-sdk's output is shown in full and not kept")
         log_dir = None
     if log_dir is not None:
         cmd.extend(["--log-file-path", str(log_dir)])
@@ -2004,6 +2805,7 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
     content_root = input_file.parent.parent.resolve()
     git_dir = content_root / ".git"
     temporary_git = not git_dir.exists()
+    scratch_log = None
 
     try:
         if temporary_git:
@@ -2040,19 +2842,43 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
             except subprocess.CalledProcessError as e:
                 click.echo(f"[WARN] Could not initialise git repository: {e}")
 
-        click.echo(f"Uploading {pack_name} to {base_url}...")
+        click.echo(f"Uploading {pack_name} to {shown_url(base_url)}...")
 
         try:
             env = sdk_environment(content_root)
 
-            console_log = None if log_dir is None else log_dir / "console.log"
-            returncode = run_sdk_streamed(
-                cmd, env=env, cwd=str(content_root),
-                log_path=console_log,
-                verbose=verbose,
-            )
+            if log_dir is not None:
+                console_log = log_dir / "console.log"
+            else:
+                # With no log folder, a gateway or dropped-connection failure
+                # lost its explanation, which exists to stop an immediate
+                # re-upload. The output goes to a scratch file instead, read
+                # back to explain a failure and then removed; it is shown in
+                # full, since nothing kept holds what would be dropped.
+                console_log = scratch_log = scratch_console_log()
+            try:
+                returncode = run_sdk_streamed(
+                    cmd, env=env, cwd=str(content_root),
+                    log_path=console_log,
+                    verbose=verbose or log_dir is None,
+                )
+            except KeyboardInterrupt as stop:
+                # click's bare "Aborted!" said nothing of the upload, which
+                # may have been sent: the outcome is as unknown as an
+                # interrupted one's. Exit 1, as click's abort did. A SIGTERM
+                # is named as such: "Ctrl-C" was printed for a docker stop or
+                # a CI cancellation nobody pressed a key for.
+                how = "Ctrl-C"
+                if stop.args == (SIGTERM_STOP,):
+                    how = "docker stop" if running_in_container() else "SIGTERM"
+                click.echo(f"[FAIL] Upload stopped ({how}): the pack may already have been "
+                           "sent; check its installed version in the console before "
+                           "uploading again")
+                sys.exit(1)
             if returncode == 0:
                 click.echo("[OK] Upload completed")
+                if native_errors:
+                    click.echo(despite_findings(pack_name, native_errors, "uploaded", config))
             else:
                 explain_upload_failure(input_file, console_log, insecure)
                 click.echo("[FAIL] Upload failed")
@@ -2064,6 +2890,8 @@ def upload(pack_path, platform, xsiam, insecure, skip_validation, strict_marketp
             click.echo("Install it with: pip install demisto-sdk")
             sys.exit(1)
     finally:
+        if scratch_log is not None:
+            scratch_log.unlink(missing_ok=True)
         if temporary_git:
             leftover = remove_temporary_git_dir(git_dir)
             if leftover:
@@ -2113,25 +2941,55 @@ def check_init(config, insecure):
     click.echo("------------------")
     
     config_file = Path(config)
+    builder = None
     if config_file.exists():
-        click.echo(f"[OK] Configuration file: {config}")
+        try:
+            builder = PackBuilder(config)
+        except InvalidConfig as error:
+            for line in render_issue(config_issue(error, "Configuration file", str(error)), "FAIL"):
+                click.echo(line)
+            all_ok = False
+        else:
+            click.echo(f"[OK] Configuration file: {config}")
     else:
-        click.echo(f"[FAIL] Configuration file: {config} (not found)")
+        if config == "spellbook.yaml":
+            fix = (
+                'run check-init from the instance folder, mounted: '
+                'docker run --rm -v "$PWD":/content ghcr.io/gocortexio/spellbook check-init'
+            )
+        else:
+            fix = f"check that the path '{config}' is correct"
+        for line in render_issue(ValidationIssue(
+            rule_name="config_not_found",
+            severity="error",
+            file_path="Configuration file",
+            message=f"{config} (not found)",
+            consequence="every command that works on packs reads it, and stops without it",
+            remediation=fix,
+        ), "FAIL"):
+            click.echo(line)
         all_ok = False
     
-    if config_file.exists():
-        builder = PackBuilder(config)
+    if builder is not None:
         if builder.check_packs_dir_exists():
             packs = builder.discover_packs()
-            click.echo(f"[OK] Packs directory: {builder.packs_dir} ({len(packs)} pack(s))")
+            # SamplePack is not counted, so a fresh instance read "(0 pack(s))"
+            # with no word of the pack it does hold.
+            samples = discover_sample_packs(builder)
+            skipped = (
+                f"; {', '.join(samples)} is skipped by bulk commands" if samples else ""
+            )
+            click.echo(
+                f"[OK] Packs directory: {display_path(builder.packs_dir)} ({len(packs)} pack(s){skipped})"
+            )
         else:
-            click.echo(f"[FAIL] Packs directory: {builder.packs_dir} (not found)")
+            click.echo(f"[FAIL] Packs directory: {display_path(builder.packs_dir)} (not found)")
             all_ok = False
         
         if builder.artifacts_dir.exists():
-            click.echo(f"[OK] Artefacts directory: {builder.artifacts_dir}")
+            click.echo(f"[OK] Artefacts directory: {display_path(builder.artifacts_dir)}")
         else:
-            click.echo(f"[INFO] Artefacts directory: {builder.artifacts_dir} (will be created)")
+            click.echo(f"[INFO] Artefacts directory: {display_path(builder.artifacts_dir)} (will be created)")
     
     try:
         git_check = subprocess.run(["git", "--version"], capture_output=True, text=True)
@@ -2190,34 +3048,76 @@ def check_init(config, insecure):
     click.echo("Upload Environment Variables")
     click.echo("----------------------------")
     
-    base_url = os.environ.get("DEMISTO_BASE_URL")
-    api_key = os.environ.get("DEMISTO_API_KEY")
-    xsiam_auth_id = os.environ.get("XSIAM_AUTH_ID")
-    
-    if base_url:
-        click.echo(f"[OK] DEMISTO_BASE_URL: {base_url[:30]}...")
+    # The rule upload applies, so `check-init && upload` cannot pass its
+    # first step and fail its second.
+    (_, _, base_url), (_, key_source, api_key), (_, auth_source, xsiam_auth_id) = (
+        upload_variables()
+    )
+
+    # Shape-checked offline, as the key is: a quoted URL, one with a line
+    # break or with no scheme was [OK] here and then a network [WARN] that
+    # no network change could fix.
+    url_issues = check_base_url()
+    if url_issues:
+        for issue in url_issues:
+            for line in render_issue(issue, "FAIL"):
+                click.echo(line)
+        all_ok = False
+    elif base_url:
+        click.echo(f"[OK] DEMISTO_BASE_URL: set ({describe_base_url(base_url)})")
     else:
         click.echo("[INFO] DEMISTO_BASE_URL: not set (required for upload)")
     
+    # Checked before the table, so a variable a finding names gets the
+    # finding in place of its line, as DEMISTO_BASE_URL does: "[OK] ... set
+    # (hidden)" followed by a [FAIL] for the same variable said both.
+    credential_issues = check_credentials()
+    shown_issues = []
+
+    def credential_findings(variable: str) -> bool:
+        """Print the findings that name variable; True if there were any."""
+        named = [
+            issue for issue in credential_issues
+            if variable in (part.strip() for part in str(issue.file_path).split("/"))
+        ]
+        for issue in named:
+            if issue not in shown_issues:
+                shown_issues.append(issue)
+                for line in render_issue(issue, "FAIL"):
+                    click.echo(line)
+        return bool(named)
+
     if api_key:
-        click.echo("[OK] DEMISTO_API_KEY: set (hidden)")
+        if not credential_findings(key_source):
+            via = f" as {key_source}" if key_source != "DEMISTO_API_KEY" else ""
+            click.echo(f"[OK] DEMISTO_API_KEY: set{via} (hidden)")
     else:
         click.echo("[INFO] DEMISTO_API_KEY: not set (required for upload)")
     
     if xsiam_auth_id:
-        click.echo("[OK] XSIAM_AUTH_ID: set (hidden)")
+        if not credential_findings(auth_source):
+            via = f" as {auth_source}" if auth_source != "XSIAM_AUTH_ID" else ""
+            click.echo(f"[OK] XSIAM_AUTH_ID: set{via} (hidden)")
     else:
         # Every upload sends it: with neither flag, upload goes to Cortex
         # Platform, as --platform does, and both targets need the auth ID.
         click.echo("[INFO] XSIAM_AUTH_ID: not set (required for upload)")
 
-    upload_ready = base_url and (api_key or os.environ.get("DEMISTO_ADVANCED_API_KEY"))
+    upload_ready = bool(base_url and api_key and xsiam_auth_id) and not url_issues
 
     # Set but wrong is a failure, unlike unset: a swapped key and auth ID
     # otherwise surface only at upload, as "Could not connect to the server".
     # No route to the tenant is only a warning - it does not affect builds,
     # and `check-init && build --all` runs in CI jobs that have none.
-    if upload_ready:
+    for issue in credential_issues:
+        if issue not in shown_issues:
+            for line in render_issue(issue, "FAIL"):
+                click.echo(line)
+    if credential_issues:
+        # Wrong settings: the tenant would only reject them, so it is not
+        # called, as report_tenant_readiness itself would not.
+        all_ok = False
+    elif upload_ready:
         readiness = report_tenant_readiness(
             insecure=insecure, label="FAIL", unreachable_label="WARN"
         )
@@ -2225,13 +3125,6 @@ def check_init(config, insecure):
             all_ok = False
         elif readiness == "unreachable":
             has_warnings = True
-    elif api_key or xsiam_auth_id:
-        credential_issues = check_credentials()
-        for issue in credential_issues:
-            for line in render_issue(issue, "FAIL"):
-                click.echo(line)
-        if credential_issues:
-            all_ok = False
     
     click.echo("")
     if not all_ok:
@@ -2260,6 +3153,7 @@ def summon():
     Import from exports:
         cat export.json | spellbook summon correlation MyPack
         cat rule.xif | spellbook summon datamodel MyPack
+        cat rule.xif | spellbook summon parsing MyPack
 
     \b
     Place an authored correlation rule (YAML):
@@ -2270,9 +3164,11 @@ def summon():
         cat prompt.txt | spellbook summon prompt MyPack --name TriagePrompt
 
     \b
-    Generate from templates:
+    Generate from templates (every token set):
         spellbook summon template intel_retrohunt MyPack \\
-            --set DATASET=microsoft_windows_raw --set LOOKBACK=30d
+            --set DATASET=panw_ngfw_traffic_raw --set LOOKBACK=30d \\
+            --set INDICATOR_TYPE='"IP"' --set MATCH_FIELD=target_ipv4 \\
+            --set SOURCE_FIELDS='source_ip, dest_ip, _time'
 
     \b
     List available templates:
@@ -2307,8 +3203,9 @@ def summon_correlation(pack_name, config):
 
     Both forms are placed the same way. Every rule is cleaned of tenant-local
     fields (rule_id, simple_schedule, lookup_mapping) and given fromversion
-    when it has none; a fromversion below the house floor, and a timezone
-    that names a place, are warned about. Its xql_query is kept byte for
+    when it has none; a fromversion below 8.4.0 (the version spellbook gives
+    the items it generates), and a timezone that names a place, are warned
+    about. Its xql_query is kept byte for
     byte (CRLF and CR become LF), and long lines are written unfolded.
 
     Each rule's identity is resolved against the pack. A rule carrying a
@@ -2327,18 +3224,18 @@ def summon_correlation(pack_name, config):
       spellbook summon correlation MyPack < rules.json
       cat MyRule.yml | spellbook summon correlation MyPack
     """
-    check_environment(config)
+    example = (
+        "cat rules.json | docker run -i --rm -v \"$PWD\":/content \\\n"
+        "      ghcr.io/gocortexio/spellbook summon correlation MyPack"
+    )
+    check_environment(config, stdin_example=example)
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
 
     click.echo(f"Spellbook v{__version__}")
     click.echo("")
     click.echo(f"Summoning correlation rules into {pack_name}...")
-    content = read_stdin_or_exit(
-        "JSON or YAML",
-        "cat rules.json | docker run -i --rm -v \"$PWD\":/content \\\n"
-        "      ghcr.io/gocortexio/spellbook summon correlation MyPack",
-    )
+    content = read_stdin_or_exit("JSON or YAML", example, strict_utf8=True)
     content = content.replace("\r\n", "\n")
 
     importer = CorrelationImporter(builder.packs_dir)
@@ -2348,6 +3245,14 @@ def summon_correlation(pack_name, config):
     except ValueError as e:
         click.echo(f"[ERROR] {e}")
         sys.exit(1)
+    except OSError as e:
+        # Raised before any rule is placed: CorrelationRules cannot be made
+        # or listed. Each rule's own write failure is reported per rule.
+        try:
+            verb = "write" if e.filename and Path(e.filename).exists() else "create"
+        except OSError:
+            verb = "write"
+        abort_on_os_error(e, verb, "Nothing was written.")
 
     if form == "yaml":
         click.echo(f"[INFO] Read {len(results)} correlation rule(s) from YAML")
@@ -2367,12 +3272,22 @@ def summon_correlation(pack_name, config):
         else:
             click.echo(f"[ERROR] {result['name']}: {result['error']}")
 
+    unwritable = next((r["os_error"] for r in results if r.get("os_error")), None)
+    if unwritable is not None:
+        click.echo("")
+        explain_os_error(unwritable)
+
     click.echo("")
     if success_count == len(results):
         click.echo(f"[OK] Summoned {success_count} correlation rule(s) to {pack_name}")
     else:
+        # An [ERROR], as validate and upload end a failure with one: the
+        # command exits 1, whether or not any rule was written.
         failed = len(results) - success_count
-        click.echo(f"[WARN] Summoned {success_count} rule(s), {failed} failed")
+        click.echo(
+            f"[ERROR] Summoned {success_count} of {len(results)} correlation "
+            f"rule(s): {failed} failed - see above"
+        )
         sys.exit(1)
 
 
@@ -2395,7 +3310,7 @@ def summon_correlation(pack_name, config):
     "--fromversion",
     "from_version",
     default=DEFAULT_FROM_VERSION,
-    help="Platform version the rule declares (default: "
+    help="Platform version the rule declares, as X.Y.Z (default: "
          f"{DEFAULT_FROM_VERSION}). Sibling modelling rules in one pack must "
          "not share it, or only one of them activates on the tenant."
 )
@@ -2419,20 +3334,30 @@ def summon_datamodel(pack_name, name, minimal_schema, from_version, config):
     demisto-sdk binds them together: the rule YAML, the XIF, and the schema.
 
     The package is named after the dataset by default (for example
-    cloudflare_account_audit_raw becomes CloudflareAccountAudit), so a pack can
-    hold many rules without collision. Use --name to override the base name.
+    cloudflare_account_audit_raw becomes CloudflareAccountAudit). Use --name
+    to override the base name. To model several datasets, put a
+    [MODEL: dataset=...] block for each in one rule: two modelling rule
+    directories in a pack at the same --fromversion cannot both activate, and
+    a [WARN] says when the pack already holds one at it.
 
     Schema columns are inferred from the fields the rule reads but never
-    assigns, so _raw_log is declared only when the rule reads it. A column
-    compared to a bareword true/false is typed boolean; everything else is
-    written as string, and a [WARN] names the columns whose type most likely
-    needs correcting. Review those before uploading.
+    assigns, each dataset's from its own [MODEL:] block and the [RULE:]
+    sections it calls, so _raw_log is declared only when the rule reads it.
+    A column compared to a bareword true/false is typed boolean; everything
+    else is written as string, and a [WARN] names the columns whose type most
+    likely needs correcting. Review those before uploading. --minimal-schema
+    writes only _raw_log, with a [WARN] naming the columns the rule reads that
+    it leaves out.
 
+    \b
     Example:
       cat rule.xif | spellbook summon datamodel MyPack
       spellbook summon datamodel MyPack < rule.xif
     """
-    check_environment(config)
+    check_environment(config, stdin_example=(
+        "cat rule.xif | docker run -i --rm -v \"$PWD\":/content \\\n"
+        "      ghcr.io/gocortexio/spellbook summon datamodel MyPack"
+    ))
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
 
@@ -2489,19 +3414,27 @@ def sync_defaults(pack_name, all_packs, apply_changes, config):
     """Carry configured identity values into existing packs.
 
     A pack created before a value was set in spellbook.yaml carries the empty
-    value it was scaffolded with. This fills those in: url, email, githubUser
-    and CONTRIBUTORS.json.
+    value it was scaffolded with. This fills in the configured url, email and
+    githubUser, and writes a missing or empty CONTRIBUTORS.json with the
+    default credit create writes.
 
     Only EMPTY fields are filled. A pack holding a different value keeps it and
     the difference is reported, so a deliberate per-pack choice is never
-    silently discarded.
+    silently discarded. A filled CONTRIBUTORS.json is left as it is.
 
-    Reports what would change and writes nothing unless --apply is given.
+    Reports what would change and writes nothing unless --apply is given. A
+    pack whose pack_metadata.json or CONTRIBUTORS.json cannot be read is
+    skipped, and the command then exits 1.
 
+    \b
     Example:
       spellbook sync-defaults --all
       spellbook sync-defaults --all --apply
     """
+    # A name given with --all was ignored, and every pack was synced.
+    if pack_name and all_packs:
+        click.echo("[ERROR] Give a pack name or --all, not both")
+        sys.exit(1)
     check_environment(config)
     builder = PackBuilder(config)
 
@@ -2520,7 +3453,8 @@ def sync_defaults(pack_name, all_packs, apply_changes, config):
         click.echo("Dry run - nothing will be written. Add --apply to make changes.")
         click.echo("")
 
-    filled = differs = skipped = 0
+    filled = differs = 0
+    skipped = []
     for pack in packs:
         try:
             records = builder.sync_pack_defaults(pack, apply=apply_changes)
@@ -2528,10 +3462,10 @@ def sync_defaults(pack_name, all_packs, apply_changes, config):
             # Report and skip rather than abort: under --all, one unreadable
             # pack must not stop the rest, and skipping is what protects it.
             click.echo(f"{pack}")
-            click.echo(f"  [ERROR] {error}")
+            click.echo(f"  [ERROR] {metadata_error_shown(error)}")
             click.echo("  [SKIPPED] not touched - fix the JSON and run again")
             click.echo("")
-            skipped += 1
+            skipped.append(pack)
             continue
         rows = [r for r in records if r["action"] != "set"]
         if not rows:
@@ -2553,17 +3487,26 @@ def sync_defaults(pack_name, all_packs, apply_changes, config):
                 )
         click.echo("")
 
+    # The skipped packs are counted once, in the [ERROR] line below that
+    # names them: said here too, the count came twice, in two casings.
     label = "[OK]" if not skipped else "[WARN]"
     click.echo(
         f"{label} {filled} field(s) {'filled' if apply_changes else 'to fill'}, "
         f"{differs} left as they are"
-        + (f", {skipped} pack(s) SKIPPED as unreadable" if skipped else "")
     )
     if differs and not apply_changes:
         click.echo(
             "      a 'differs' field is never overwritten - change it by hand "
             "if the config value is the one you want"
         )
+    if skipped:
+        # Exited 0, so `sync-defaults X --apply && ...` carried on as if the
+        # pack had been synced when nothing was written to it.
+        click.echo(
+            f"[ERROR] {len(skipped)} pack(s) skipped as unreadable: "
+            f"{', '.join(skipped)}"
+        )
+        sys.exit(1)
 
 
 @summon.command("parsing")
@@ -2600,11 +3543,15 @@ def summon_parsing(pack_name, name, config):
     acme_widget_raw becomes AcmeWidget), so a pack can hold a parsing rule
     per source without collision. Use --name to override the base name.
 
+    \b
     Example:
       cat rule.xif | spellbook summon parsing MyPack
       spellbook summon parsing MyPack < rule.xif
     """
-    check_environment(config)
+    check_environment(config, stdin_example=(
+        "cat rule.xif | docker run -i --rm -v \"$PWD\":/content \\\n"
+        "      ghcr.io/gocortexio/spellbook summon parsing MyPack"
+    ))
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
 
@@ -2783,15 +3730,19 @@ def summon_prompt(pack_name, name, prompt_file, pretty_name, comment, model_tier
     than it will not get the prompt.
 
     Re-running over a prompt script replaces it. A name taken by a code
-    script, or differing from an existing script folder only in case, is
-    refused before anything is written.
+    script, already the id of another script in Scripts/ (a flat
+    script-<name>.yml included), or differing from an existing script folder
+    only in case, is refused before anything is written.
 
     \b
     Example:
       cat prompt.txt | spellbook summon prompt MyPack --name TriagePrompt
       spellbook summon prompt MyPack --name TriagePrompt --prompt-file prompt.txt
     """
-    check_environment(config)
+    check_environment(config, stdin_example=None if prompt_file else (
+        "cat prompt.txt | docker run -i --rm -v \"$PWD\":/content \\\n"
+        "      ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt"
+    ))
     builder = PackBuilder(config)
     builder.validate_pack_exists(pack_name)
 
@@ -2801,7 +3752,33 @@ def summon_prompt(pack_name, name, prompt_file, pretty_name, comment, model_tier
 
     if prompt_file:
         prompt_path = Path(prompt_file)
-        if not prompt_path.is_file():
+        try:
+            is_directory = prompt_path.is_dir()
+        except OSError:
+            # One the container may not search (a root user's ~) is left to
+            # the is_file check below, which meets the same error.
+            is_directory = False
+        if is_directory:
+            click.echo(f"[ERROR] Prompt file is a directory, not a file: {prompt_file}")
+            click.echo("")
+            click.echo("  Give the path of the file that holds the prompt.")
+            click.echo("")
+            sys.exit(1)
+        try:
+            prompt_is_file = prompt_path.is_file()
+        except OSError as e:
+            # A folder uid 1000 cannot search, such as root's home: is_file()
+            # raised rather than answering, and the run ended in a traceback.
+            click.echo(f"[ERROR] Cannot read prompt file {prompt_file}: {e.strerror or e}")
+            click.echo("")
+            if not _inside_cwd(prompt_path):
+                click.echo("  In Docker the file must be inside the mounted content")
+                click.echo("  directory; give its path relative to that directory.")
+            explain_os_error(e, "read")
+            click.echo("  Nothing was written.")
+            click.echo("")
+            sys.exit(1)
+        if not prompt_is_file:
             click.echo(f"[ERROR] Prompt file not found: {prompt_file}")
             click.echo("")
             click.echo("  In Docker the file must be inside the mounted content")
@@ -2811,11 +3788,20 @@ def summon_prompt(pack_name, name, prompt_file, pretty_name, comment, model_tier
         try:
             prompt_text = prompt_path.read_text(encoding="utf-8")
         except UnicodeDecodeError as e:
-            click.echo(f"[ERROR] Prompt file is not UTF-8 text: {prompt_file} ({e.reason} "
-                       f"at byte {e.start})")
+            click.echo(f"[ERROR] Prompt file is not UTF-8 text: {prompt_file} "
+                       f"({where_not_utf8(e)})")
+            click.echo("")
+            click.echo("  Save it as UTF-8 and run again.")
+            click.echo("")
             sys.exit(1)
         except OSError as e:
             click.echo(f"[ERROR] Cannot read prompt file {prompt_file}: {e.strerror or e}")
+            sys.exit(1)
+        if not prompt_text.lstrip("\ufeff").strip():
+            click.echo(f"[ERROR] Prompt file is empty: {prompt_file}")
+            click.echo("")
+            click.echo("  It holds no prompt text, only blank lines or nothing at all.")
+            click.echo("")
             sys.exit(1)
     else:
         if sys.stdin.isatty():
@@ -2826,6 +3812,10 @@ def summon_prompt(pack_name, name, prompt_file, pretty_name, comment, model_tier
             "      ghcr.io/gocortexio/spellbook summon prompt MyPack --name TriagePrompt",
             paste=False,
             strict_utf8=True,
+            file_example=(
+                "docker run --rm -v \"$PWD\":/content ghcr.io/gocortexio/spellbook \\\n"
+                "      summon prompt MyPack --name TriagePrompt --prompt-file prompt.txt"
+            ),
         )
 
     importer = PromptScriptImporter(builder.packs_dir)
@@ -2852,7 +3842,8 @@ def summon_prompt(pack_name, name, prompt_file, pretty_name, comment, model_tier
         sys.exit(1)
 
     click.echo(
-        f"[INFO] Prompt: {result['characters']} characters, {result['lines']} lines"
+        f"[INFO] Prompt: {result['characters']} characters, {result['lines']} "
+        f"{'line' if result['lines'] == 1 else 'lines'}"
     )
     click.echo(f"[INFO] Package: Scripts/{result['name']}")
     click.echo("")
@@ -2900,18 +3891,20 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
     types (Playbooks, Triggers, Jobs, etc.).
 
     \b
-    Usage:
+    Usage (every token of intel_retrohunt set):
         spellbook summon template intel_retrohunt MyPack \\
-            --set DATASET=microsoft_windows_raw \\
-            --set MATCH_FIELD=dest_ip \\
-            --set LOOKBACK=30d
+            --set DATASET=panw_ngfw_traffic_raw \\
+            --set LOOKBACK=30d \\
+            --set INDICATOR_TYPE='"IP"' \\
+            --set MATCH_FIELD=target_ipv4 \\
+            --set SOURCE_FIELDS='source_ip, dest_ip, _time'
 
     \b
     List available templates:
         spellbook summon template --list
 
     \b
-    Interactive mode (prompts for missing tokens):
+    Interactive mode (asks for each token not set; in Docker, add -i):
         spellbook summon template intel_retrohunt MyPack
     """
     click.echo(f"Spellbook v{__version__}")
@@ -2921,6 +3914,14 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
     templates_dir = config_path.parent / "templates"
 
     if list_mode:
+        if not templates_dir.is_dir() and not config_path.exists():
+            # Outside an instance: exiting 0 with "created during init" never
+            # said the user was in the wrong folder, as the generate path does.
+            click.echo("[ERROR] Templates directory not found: templates/")
+            click.echo("")
+            click.echo(f"  Run this command from your content instance directory (no {config} here).")
+            click.echo("")
+            sys.exit(1)
         if not templates_dir.is_dir():
             click.echo("[INFO] No templates directory found")
             click.echo("")
@@ -2940,6 +3941,12 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
             click.echo(f"  {tmpl['name']}")
             if tmpl.get("content_types"):
                 click.echo(f"    Content types: {', '.join(tmpl['content_types'])}")
+            else:
+                # Listed as if it were usable, then refused when used.
+                click.echo("    No content folder (Playbooks, CorrelationRules and the")
+                click.echo("    like), so it generates nothing")
+                click.echo("")
+                continue
             if tmpl["tokens"]:
                 click.echo("    Tokens:")
                 for token in tmpl["tokens"]:
@@ -2992,6 +3999,9 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
     try:
         user_tokens = renderer.discover_tokens()
         auto_tokens = renderer.discover_auto_tokens()
+        # Refused before any prompt or header, not after them.
+        if not renderer.discover_content_types():
+            raise ValueError(NO_CONTENT_FOLDER.format(name=template_name))
     except ValueError as e:
         click.echo(f"[ERROR] {e}")
         sys.exit(1)
@@ -3006,22 +4016,57 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
         key, val = item.split("=", 1)
         key = key.upper()
         if key in auto_token_set:
+            # Advice for the user who typed it, not the template's author.
             click.echo(
-                f"[ERROR] Cannot --set auto-derived token: {key} "
-                f"(filled in automatically; use @@ sigil in templates)"
+                f"[ERROR] {key} is filled in automatically and cannot be set - "
+                f"remove --set {key}"
             )
             sys.exit(1)
         values[key] = val
+
+    # A typo such as DATASETT was ignored while the real token was asked for
+    # (or the run ended in "Aborted!"), and an unused key passed silently.
+    unknown = [key for key in values if key not in user_tokens]
+    if unknown:
+        click.echo(
+            f"[ERROR] {template_name} has no token {', '.join(unknown)} "
+            f"(its tokens: {', '.join(user_tokens) or 'none'})"
+        )
+        sys.exit(1)
 
     missing = [t for t in user_tokens if t not in values]
 
     if missing:
         click.echo(f"Template: {template_name}")
         click.echo("")
-        for token in missing:
-            prompt_text = f"  {token}"
-            value = click.prompt(prompt_text)
-            values[token] = value
+        for position, token in enumerate(missing):
+            try:
+                values[token] = click.prompt(f"  {token}")
+            except click.exceptions.Abort:
+                # click's bare "Aborted!" named no token and no --set. With
+                # no terminal - docker run without -i gives /dev/null, and a
+                # pipe of answers can run out - there is no one to ask.
+                click.echo("")
+                if sys.stdin.isatty():
+                    click.echo("[INFO] Cancelled - nothing was written")
+                    sys.exit(130)
+                unanswered = missing[position:]
+                named = (
+                    unanswered[0] if len(unanswered) == 1
+                    else f"{', '.join(unanswered[:-1])} and {unanswered[-1]}"
+                )
+                click.echo(
+                    f"[ERROR] No value for {named}, and stdin is not a terminal "
+                    f"to ask for {'one' if len(unanswered) == 1 else 'them'}"
+                )
+                click.echo("")
+                click.echo(
+                    f"  Set {'it' if len(unanswered) == 1 else 'each'} with "
+                    f"--set {unanswered[0]}=<value>, or run with -i (-it) to be asked."
+                )
+                click.echo("  Nothing was written.")
+                click.echo("")
+                sys.exit(1)
         click.echo("")
 
     if "TEMPLATE_HASH" in auto_token_set:
@@ -3066,10 +4111,35 @@ def summon_template(template_name, pack_name, token_values, list_mode, config):
             click.echo(f"[WARN] Overwrote: {result['content_type']}/{result['filename']}")
         else:
             click.echo(f"[OK] Created: {result['content_type']}/{result['filename']}")
+        for warning in result.get("warnings", []):
+            click.echo(f"[WARN] {result['content_type']}/{result['filename']}: {warning}")
 
     click.echo("")
     click.echo(f"[OK] Generated {len(results)} artefact(s) from {template_name}")
 
 
+# The argument cancel_on_sigterm gives its KeyboardInterrupt, so a message can
+# say the run was stopped by SIGTERM rather than by Ctrl-C. An argument, not a
+# subclass: subprocess.Popen's exit lets exactly KeyboardInterrupt through at
+# once, and waited for demisto-sdk to finish on a subclass, so docker stop's
+# grace ran out mid-upload and the temporary .git was left behind.
+SIGTERM_STOP = "SIGTERM"
+
+
+def cancel_on_sigterm(signum, frame) -> None:
+    """Handle SIGTERM as Ctrl-C is handled, so every cleanup runs.
+
+    docker stop, and a CI job's cancellation, end a run with SIGTERM. As the
+    container's PID 1, python ignores a signal it has no handler for, so
+    Docker killed it ten seconds later and the temporary .git validate makes
+    stayed in the content directory, where every later run took it for the
+    user's repository.
+    """
+    raise KeyboardInterrupt(SIGTERM_STOP)
+
+
 if __name__ == "__main__":
-    cli()
+    signal.signal(signal.SIGTERM, cancel_on_sigterm)
+    # The image runs this file, so click would name it, spellbook.py, in
+    # every usage line and error - a file a Docker user does not have.
+    cli(prog_name="spellbook")

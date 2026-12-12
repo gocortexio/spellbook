@@ -20,7 +20,7 @@ RUN uv export --frozen --no-dev --no-emit-project \
 # Stage 2: runtime image
 FROM python:3.11-alpine
 
-ARG SPELLBOOK_VERSION=1.25.11
+ARG SPELLBOOK_VERSION=1.27.0
 # The commit the image was built from. CI passes it (docker/metadata-action
 # already computes the SHA for the OCI label); a plain `docker build` leaves it
 # empty, and empty is meaningful - it is how `--version` tells an unstamped

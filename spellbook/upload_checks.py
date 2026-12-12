@@ -16,6 +16,7 @@ import yaml
 from .xsiam_validator import (
     SDK_PACK_DEFAULT_MARKETPLACES,
     ValidationIssue,
+    XSIAMValidator,
     _root_key_line,
     _sdk_bool,
 )
@@ -95,6 +96,25 @@ def check_pack_files(pack_path: Path) -> list[ValidationIssue]:
     return issues
 
 
+def check_pack_metadata(pack_path: Path) -> list[ValidationIssue]:
+    """Check pack_metadata.json can be read, as validate does.
+
+    demisto-sdk cannot dump a pack whose metadata does not parse: it used to
+    reach the SDK, after the tenant had been contacted, and end in a long
+    traceback. upload refuses the pack before that, on the same
+    pack_metadata_unreadable finding validate gives, as it refuses a missing
+    README.md.
+
+    Args:
+        pack_path: The pack directory.
+
+    Returns:
+        One error when the file is missing, unreadable, empty, not JSON or
+        not a JSON object; nothing when it can be read.
+    """
+    return XSIAMValidator(pack_path.parent)._check_pack_metadata_readable(pack_path)
+
+
 def _package_descriptor(package: Path) -> Path | None:
     """Return the file demisto-sdk reads a package directory's item from.
 
@@ -161,7 +181,7 @@ def _pack_marketplaces(pack_path: Path) -> tuple[list[str], bool] | None:
 
 
 def check_marketplace_drops(
-    pack_path: Path, target: str, strict: bool = False
+    pack_path: Path, target: str, strict: bool = False, flag_name: str | None = None
 ) -> list[ValidationIssue]:
     """Name each item an upload to target will leave out.
 
@@ -173,8 +193,9 @@ def check_marketplace_drops(
     from the tenant.
 
     Items that inherit the pack's marketplaces share one finding, since one
-    edit to pack_metadata.json fixes them all; an item with a list of its own
-    gets its own. The SDK also intersects that list with what each content
+    edit to pack_metadata.json fixes them all; it is made whenever the pack's
+    marketplaces lack the target, even with no item to inherit them, and is
+    the only report of that. An item with a list of its own gets its own. The SDK also intersects that list with what each content
     type supports; that per-type table is not mirrored, so an item dropped
     only by its type (a Job under --xsiam) is not named here.
 
@@ -182,6 +203,8 @@ def check_marketplace_drops(
         pack_path: The pack directory.
         target: The marketplace being uploaded to, platform or marketplacev2.
         strict: Report errors rather than warnings (--strict-marketplace).
+        flag_name: The upload flag that chose target, named in the pack-level
+            finding; None leaves it out.
 
     Returns:
         The findings, in item order.
@@ -225,6 +248,9 @@ def check_marketplace_drops(
                 "upload with --platform, or add 'marketplacev2' to its "
                 "marketplaces if the item belongs on a legacy XSIAM tenant"
             )
+        elif target not in pack_marketplaces:
+            # Inheriting the pack's list would not include it either.
+            fix = f"add '{target}' to its marketplaces"
         else:
             fix = (
                 f"add '{target}' to its marketplaces, or remove the list so it "
@@ -242,25 +268,34 @@ def check_marketplace_drops(
             consequence=consequence,
             remediation=fix,
         ))
-    if inheriting:
-        count = len(inheriting)
-        source = (
-            "demisto-sdk's default marketplaces, as pack_metadata.json names none"
-            if defaulted else "the pack's marketplaces"
-        )
+    if target not in pack_marketplaces:
+        listed = ", ".join(pack_marketplaces)
+        required = f" (required by {flag_name})" if flag_name else ""
+        if defaulted:
+            message = (
+                f"names no marketplaces, and demisto-sdk's default, [{listed}], "
+                f"does not include '{target}'{required}"
+            )
+            fix = f"give pack_metadata.json a marketplaces array that includes '{target}'"
+        else:
+            message = f"marketplaces [{listed}] do not include '{target}'{required}"
+            fix = f"add '{target}' to the marketplaces array in pack_metadata.json"
+        if inheriting:
+            count = len(inheriting)
+            message += (
+                f", so {count} item{'' if count == 1 else 's'} will not be "
+                f"uploaded: {', '.join(inheriting)}"
+            )
+            fix += ", or give each item a marketplaces list of its own that names it"
         issues.insert(0, ValidationIssue(
             rule_name="marketplace_drops_item",
             severity=severity,
             file_path=f"{pack_path.name}/pack_metadata.json",
-            message=(
-                f"{count} item{'' if count == 1 else 's'} will not be uploaded "
-                f"to '{target}', as {'it inherits' if count == 1 else 'they inherit'} "
-                f"{source}, [{', '.join(pack_marketplaces)}]: {', '.join(inheriting)}"
+            message=message,
+            consequence=consequence if inheriting else (
+                "demisto-sdk leaves out of the upload every item that inherits "
+                "the pack's marketplaces, and says nothing"
             ),
-            consequence=consequence,
-            remediation=(
-                f"add '{target}' to the marketplaces array in pack_metadata.json, "
-                f"or give each item a marketplaces list of its own that names it"
-            ),
+            remediation=fix,
         ))
     return issues

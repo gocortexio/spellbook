@@ -6,27 +6,37 @@ Pack Builder Module
 Handles discovery, validation, and packaging of Cortex Platform content packs.
 """
 
+import atexit
 import json
 import os
 import re
+import shlex
 import shutil
 import stat
 import subprocess
 import sys
+import tempfile
 import time
 import zipfile
 from pathlib import Path
 
 import click
+from packaging.version import InvalidVersion, Version
 
+from .config import directory_inside, load_config
 from .pack_template import DEFAULT_CONTRIBUTORS
 import yaml
 
-from .pack_tests import run_pack_tests
+from .pack_tests import find_testable_packages, run_pack_tests
 from .python_lint import run_ruff_check
-from .sdk_console import SDK_VALIDATE_PASS_PATTERNS, drop_noise
+from .python_lint import unparsable_files
+from .sdk_console import SDK_NOISE_PATTERNS, SDK_VALIDATE_PASS_PATTERNS, drop_noise
+from .sdk_console import SDK_VALIDATE_HINT_PATTERNS
+from .sdk_console import display_path
 from .version_manager import VersionManager
 from .xsiam_validator import ValidationIssue, check_docker_images, render_issue
+from .xsiam_validator import XSIAMValidator
+from .xsiam_validator import pack_ignore_percent_issue
 
 
 EXCLUDED_PACKS = ["SamplePack"]
@@ -165,11 +175,47 @@ SDK_VALIDATOR_FRAME_PATTERN = re.compile(
 )
 # An exception line can carry a whole URL or response body.
 SDK_CRASH_DETAIL_LIMIT = 300
+# pydantic's ValidationError puts what failed on the lines after its own:
+# each error's location (`contributors`, `contentItems -> Integration -> 1 ->
+# supportedModules`), unindented, then its message, indented.
+PYDANTIC_VALIDATION_ERROR = re.compile(r"ValidationError: \d+ validation errors? for \w+$")
+PYDANTIC_ERROR_TYPE = re.compile(r"\s*\(type=[^)]*\)$")
 SDK_CRASH_RULE = "sdk_crashed"
 # One demisto-sdk finding, as it prints it: `<path>: [DS108] - <message>`.
 SDK_FINDING_LINE_PATTERN = re.compile(
     r"^(?P<path>\S.*?): \[(?P<code>[A-Z]{2}\d{3})\] - (?P<message>.*)$", re.M
 )
+# What demisto-sdk logs when the path it was given is not content it can
+# read - for a pack, most often a pack_metadata.json it cannot parse. It then
+# validates nothing, prints "All validations passed." and exits 0, so the
+# line is a failure whatever the exit code (initializer.py, base_content.py).
+SDK_INVALID_CONTENT_PATH_PATTERN = re.compile(
+    r"^Invalid content path provided: (?P<path>.+?)\. Please provide a valid "
+    r"content item or pack path", re.M
+)
+SDK_PACK_UNREAD_RULE = "sdk_pack_unread"
+# What demisto-sdk logs for an item it cannot parse, before it validates
+# anything: the file and its parser's error (tools.py get_file), then the
+# item (content_item.py, pack.py). It then fails the whole pack as BA102,
+# "please refer to the error above", having checked nothing else in it, and
+# that error above is untagged and absent from --json.
+SDK_STRUCTURE_ISSUE_PATTERN = re.compile(
+    r"^(?P<path>\S.*?) has a structure issue of file type \.?(?P<type>\w+)$"
+)
+SDK_UNPARSED_ITEM_PATTERNS = (
+    re.compile(r"^Failed to parse (?P<path>\S.*?): (?P<cause>.*)$"),
+    re.compile(r"^(?P<path>\S.*?) - invalid content item$"),
+)
+# Lines that start the SDK's next message, ending a parser error's detail.
+SDK_PARSE_LOG_STARTS = (
+    "Failed to parse ", "Could not parse content from ",
+    "Invalid content path provided", "Starting validate items",
+)
+SDK_PARSE_POSITION = re.compile(r"line (\d+), column (\d+)")
+SDK_PARSE_ERROR_ABOVE = "please refer to the error above"
+SDK_PARSE_FILE_TYPES = {"yml": "YAML", "yaml": "YAML", "json": "JSON"}
+# PA128's files, which its message names only as a group.
+SDK_PA128_FILES = ("README.md", ".pack-ignore", ".secrets-ignore")
 
 # How long to let HEAD settle before believing it does not resolve. On a Docker
 # Desktop bind mount a commit made on the host moments before the container
@@ -218,6 +264,10 @@ TEMP_REPO_ORIGIN_URL = "https://spellbook.invalid/local/packs.git"
 TEMPORARY_GIT_REMOVE_ATTEMPTS = 5
 TEMPORARY_GIT_REMOVE_DELAY_SECONDS = 0.5
 TEMPORARY_GIT_CLEANUP_RULE = "sdk_git_cleanup_failed"
+# The file git names when `git add -A` cannot read it.
+GIT_UNREADABLE_FILE_PATTERN = re.compile(
+    r"""open\("(?P<open>[^"]+)"\): Permission denied|unable to index file '(?P<index>[^']+)'"""
+)
 
 # demisto-sdk colours its finding lines even into a pipe, and the escapes
 # landed in --json as `"\x1b[31mPacks/..."` paths, so they are stripped before
@@ -245,6 +295,72 @@ SDK_WARNING_FILTERS = "ignore::FutureWarning:google.api_core._python_version_sup
 STAGE_PYTHON_LINT = "python-lint"
 STAGE_UNIT_TESTS = "unit-tests"
 STAGE_SDK = "demisto-sdk"
+# How the closing "<stages> failed for <pack>" line names each stage.
+STAGE_LABELS = {
+    STAGE_PYTHON_LINT: "Python lint",
+    STAGE_UNIT_TESTS: "unit tests",
+    STAGE_SDK: "demisto-sdk",
+}
+
+
+def failed_stages_line(
+    pack_name: str, stages: list[str], sdk_codes: list[str] | None = None,
+    not_run: list[str] | None = None,
+) -> str:
+    """The stage line a failed pack ends on, naming every stage that failed.
+
+    A stage line, not the pack's verdict, which the caller gives: so it
+    names the stages rather than saying "Validation failed" a second time.
+
+    Args:
+        sdk_codes: The codes demisto-sdk failed on, when its own summary
+            named none (a BA102): carried here rather than on a line of
+            their own, which said the same thing as this one.
+        not_run: Stages that did not run rather than failed, such as unit
+            tests pytest stopped before running: "failed" said the
+            opposite of the finding above it.
+    """
+    not_run = [stage for stage in dict.fromkeys(not_run or []) if stage in stages]
+
+    def join(names: list[str]) -> str:
+        labels = [STAGE_LABELS[stage] for stage in names]
+        return labels[0] if len(labels) == 1 else f"{', '.join(labels[:-1])} and {labels[-1]}"
+
+    failed = [stage for stage in dict.fromkeys(stages) if stage not in not_run]
+    parts = []
+    if failed:
+        parts.append(f"{join(failed)} failed")
+    if not_run:
+        parts.append(f"{join(not_run)} did not run")
+    named = " and ".join(parts)
+    # A sentence starts with a capital; demisto-sdk is spelt as it is.
+    if not named.startswith("demisto-sdk"):
+        named = named[0].upper() + named[1:]
+    line = f"{named} for {pack_name}"
+    if sdk_codes and STAGE_SDK in failed:
+        codes = ", ".join(sdk_codes)
+        line += f" on: {codes}" if failed == [STAGE_SDK] and not not_run else f" (demisto-sdk on: {codes})"
+    return line
+
+
+def config_flag(config) -> str:
+    """" -c <config>" for a configuration other than the default, else "".
+
+    For a command a hint prints: without it, the command copied as printed
+    read the default spellbook.yaml and failed with "Configuration file not
+    found".
+    """
+    config = str(config)
+    default = Path("spellbook.yaml")
+    if config == "spellbook.yaml" or Path(config).resolve() == default.resolve():
+        return ""
+    return f" -c {shlex.quote(config)}"
+
+
+def unit_tests_did_not_run(issues: list[ValidationIssue]) -> bool:
+    """True when the unit-tests stage's findings say no test ran, and none failed."""
+    rules = {issue.rule_name for issue in issues}
+    return "unit_tests_not_run" in rules and not rules & {"unit_tests_failed", "unit_tests_timed_out"}
 
 
 def parse_sdk_findings(output: str, packs_dirname: str = "Packs") -> list[ValidationIssue]:
@@ -282,12 +398,150 @@ def parse_sdk_findings(output: str, packs_dirname: str = "Packs") -> list[Valida
                 "the message states what the validator requires; fix the named "
                 "file and re-run. The rule_name is the demisto-sdk code to "
                 "look up"
+                if len(parts) > 1 else
+                "the message states what the validator requires of the pack; "
+                "fix it and re-run. The rule_name is the demisto-sdk code to "
+                "look up"
             ),
         ))
     return findings
 
 
-def _fatal_traceback(output: str) -> tuple[str, str]:
+def sdk_stage_findings(
+    output: str, packs_dirname: str, pack_path: Path,
+) -> tuple[list[ValidationIssue], list[ValidationIssue]]:
+    """Return the SDK's findings: those it printed in full, and those restated.
+
+    Most finding lines say all there is, so they are only collected for
+    --json. Two say less than spellbook can, and are replaced by a finding
+    that is also shown: a BA102 "please refer to the error above", by one
+    finding per item the SDK could not parse (describe_unparsed_items), and
+    PA128, which names its three files only as a group, by one naming the
+    files that are missing.
+
+    Returns:
+        (findings to collect, findings to show and collect).
+    """
+    collected, restated = [], []
+    unparsed = describe_unparsed_items(output, packs_dirname)
+    for finding in parse_sdk_findings(output, packs_dirname):
+        if finding.rule_name == "BA102" and SDK_PARSE_ERROR_ABOVE in finding.message and unparsed:
+            continue
+        if finding.rule_name == "PA128":
+            missing = [name for name in SDK_PA128_FILES if not (pack_path / name).is_file()]
+            if missing:
+                listed = ", ".join(missing)
+                finding.message = f"missing {listed} (PA128: {finding.message})"
+                finding.remediation = (
+                    f"create {'them' if len(missing) > 1 else 'it'} in "
+                    f"{pack_path.name}/; an empty file is enough for PA128"
+                )
+                restated.append(finding)
+                continue
+        collected.append(finding)
+    return collected, restated + unparsed
+
+
+def describe_unparsed_items(output: str, packs_dirname: str = "Packs") -> list[ValidationIssue]:
+    """Return a BA102 finding for each item demisto-sdk could not parse.
+
+    Each names the item's file, and the parser's error and line when the
+    SDK logged them, where the SDK's own BA102 named only the pack.
+
+    Args:
+        output: The SDK's combined stdout and stderr.
+        packs_dirname: The packs directory name, stripped from paths.
+
+    Returns:
+        One finding per item, in the order logged.
+    """
+    lines = ANSI_ESCAPE_PATTERN.sub("", output).splitlines()
+    structure: dict[str, tuple[str, list[str]]] = {}
+    items: dict[str, str] = {}
+    index = 0
+    while index < len(lines):
+        line = lines[index]
+        index += 1
+        issue = SDK_STRUCTURE_ISSUE_PATTERN.match(line)
+        if issue:
+            detail = []
+            while index < len(lines) and lines[index].strip() and not (
+                lines[index].startswith(SDK_PARSE_LOG_STARTS)
+                or SDK_STRUCTURE_ISSUE_PATTERN.match(lines[index])
+                or SDK_FINDING_LINE_PATTERN.match(lines[index])
+                or any(p.match(lines[index]) for p in SDK_UNPARSED_ITEM_PATTERNS)
+            ):
+                detail.append(lines[index])
+                index += 1
+            structure[issue.group("path")] = (issue.group("type"), detail)
+            continue
+        for pattern in SDK_UNPARSED_ITEM_PATTERNS:
+            item = pattern.match(line)
+            if item:
+                cause = item.groupdict().get("cause") or ""
+                if cause.strip() in ("", "None"):
+                    cause = items.get(item.group("path"), "")
+                items[item.group("path")] = cause.strip()
+                break
+
+    def shown(path: str) -> str:
+        parts = Path(path).parts
+        return str(Path(*parts[1:])) if len(parts) > 1 and parts[0] == packs_dirname else path
+
+    findings = []
+    for item, cause in items.items():
+        broken = next(
+            ((path, found) for path, found in structure.items()
+             if path == item or path.startswith(item.rstrip("/") + "/")),
+            None,
+        )
+        line_number = None
+        if broken is not None:
+            path, (file_type, detail) = broken
+            name = Path(path).name
+            said = "; ".join(
+                text.strip() for text in detail if not text.strip().startswith("in \"")
+            )
+            positions = SDK_PARSE_POSITION.findall("\n".join(detail))
+            where = ""
+            if positions:
+                line_number = int(positions[-1][0])
+                where = f" (line {positions[-1][0]}, column {positions[-1][1]})"
+            kind = SDK_PARSE_FILE_TYPES.get(file_type.lower(), file_type)
+            file_path = shown(path)
+            message = f"is not valid {kind}, so demisto-sdk cannot parse the item: {said}{where}"
+            remediation = (
+                f"correct {name}" + (f" at line {positions[-1][0]}" if positions else "")
+                + ", and re-run"
+            )
+        elif cause:
+            file_path = shown(item)
+            message = f"demisto-sdk cannot parse this item: {cause}"
+            remediation = "the message names what the item lacks; correct it and re-run"
+        else:
+            file_path = shown(item)
+            message = "demisto-sdk cannot parse this item, and gives no reason"
+            remediation = (
+                "check its YAML has every key its content type requires - a "
+                "script needs `type`, for one - and re-run"
+            )
+        findings.append(ValidationIssue(
+            rule_name="BA102",
+            severity="error",
+            file_path=file_path,
+            line_number=line_number,
+            message=message,
+            consequence=(
+                "demisto-sdk stops at an item it cannot parse, so it checked "
+                "nothing else in the pack; the store's CI fails it the same "
+                "way (BA102)"
+            ),
+            remediation=remediation,
+        ))
+    return findings
+
+
+def _fatal_traceback(output: str) -> tuple[str, str, list[str]]:
     """Return the exception that stopped the run, and the validator it was in.
 
     The LAST traceback is the fatal one - a chained exception prints several,
@@ -302,8 +556,12 @@ def _fatal_traceback(output: str) -> tuple[str, str]:
     been run against any item. And only a selected validator is named, since
     a frame in an unselected one is a helper it lent, not the check that ran.
 
+    A pydantic ValidationError names nothing but the model on its own line,
+    so the field locations and messages after it are kept with it.
+
     Returns:
-        (exception line, validator code); either may be "".
+        (exception line, validator code, the last part of each pydantic
+        error's location); the strings may be "" and the list empty.
     """
     lines = output.splitlines()
     headers = []
@@ -320,7 +578,7 @@ def _fatal_traceback(output: str) -> tuple[str, str]:
             continue
         headers.append((number, is_group))
     if not headers:
-        return "", ""
+        return "", "", []
 
     start, is_group = headers[-1]
     block = lines[start + 1:]
@@ -329,7 +587,8 @@ def _fatal_traceback(output: str) -> tuple[str, str]:
 
     exception = ""
     frames = []
-    for line in block:
+    fields = []
+    for index, line in enumerate(block):
         if not line.strip():
             continue
         if line[0].isspace():
@@ -340,6 +599,11 @@ def _fatal_traceback(output: str) -> tuple[str, str]:
         if line.startswith((">", "+")):
             continue
         exception = line.strip()
+        if PYDANTIC_VALIDATION_ERROR.search(exception):
+            errors = _pydantic_errors(block[index + 1:])
+            if errors:
+                exception += ": " + "; ".join(f"{where} - {what}" for where, what in errors)
+                fields = [where.split(" -> ")[-1] for where, _ in errors]
         break
 
     validator = ""
@@ -349,10 +613,31 @@ def _fatal_traceback(output: str) -> tuple[str, str]:
         match = SDK_VALIDATOR_FRAME_PATTERN.search(frame)
         if match and match.group(1) in SDK_SELECTED_VALIDATIONS:
             validator = match.group(1)
-    return exception, validator
+    return exception, validator, fields
 
 
-def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> ValidationIssue | None:
+def _pydantic_errors(lines: list[str]) -> list[tuple[str, str]]:
+    """Read pydantic's (location, message) pairs from the lines after its header."""
+    errors = []
+    location = None
+    for line in lines:
+        if not line.strip():
+            break
+        if not line[0].isspace():
+            if location is not None:
+                break
+            location = line.strip()
+            continue
+        if location is None:
+            break
+        errors.append((location, PYDANTIC_ERROR_TYPE.sub("", line.strip())))
+        location = None
+    return errors
+
+
+def describe_sdk_failure(
+    pack_name: str, returncode: int, output: str, pack_path: Path | None = None,
+) -> ValidationIssue | None:
     """Return a finding for a demisto-sdk run that failed without reporting one.
 
     A non-zero exit that printed at least one `[XX000]` finding is an ordinary
@@ -366,6 +651,10 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
         pack_name: The pack being validated.
         returncode: The SDK's exit status.
         output: Its stdout and stderr, combined.
+        pack_path: The pack's directory. When a pydantic error names a field
+            spellbook's own checks also report on, the fix points at that
+            finding: the SDK crashing on it is the content's fault, not the
+            SDK's.
 
     Returns:
         The finding, or None when the run passed or reported findings of its own.
@@ -382,7 +671,8 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
     lines = output.splitlines()
     # A killed run is described as killed even when an earlier, handled
     # traceback is in the output: that traceback did not stop it.
-    exception, validator = ("", "") if returncode < 0 else _fatal_traceback(output)
+    exception, validator, fields = ("", "", []) if returncode < 0 else _fatal_traceback(output)
+    related = _findings_naming(pack_path, fields) if fields and pack_path else []
 
     consequence = (
         "none of demisto-sdk's checks reported, so the pack is unvalidated "
@@ -391,7 +681,26 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
     )
     do_not_route_around = "Do not edit valid content to route around it."
 
-    if exception:
+    if exception and related:
+        where = f" in {validator}" if validator else ""
+        message = f"demisto-sdk crashed{where} before reporting any finding: {clip(exception)}"
+        # Every one of them: which of several the SDK tripped on first, its
+        # location (an index into the pack's items) does not say.
+        rules = " and ".join(dict.fromkeys(issue.rule_name for issue in related))
+        files = " and ".join(dict.fromkeys(issue.file_path for issue in related))
+        several = len(related) > 1
+        consequence = (
+            "none of demisto-sdk's checks reported, so the pack is unvalidated "
+            f"rather than failed on a finding; it clears once the {rules} "
+            f"finding{'s are' if several else ' is'} fixed"
+        )
+        remediation = (
+            f"spellbook's own {rules} finding{'s' if several else ''} on "
+            f"{files} name{'' if several else 's'} the same field and how to "
+            f"fix it; fix {'them' if several else 'that'} and re-run. The "
+            f"pack's content is at fault here, not demisto-sdk"
+        )
+    elif exception:
         where = f" in {validator}" if validator else ""
         message = f"demisto-sdk crashed{where} before reporting any finding: {clip(exception)}"
         remediation = "the exception names the cause. "
@@ -411,9 +720,15 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
             f"demisto-sdk was killed by signal {-returncode} before reporting "
             f"any finding"
         )
+        # No exception here, so the crash wording about one does not fit.
+        consequence = (
+            "demisto-sdk was stopped before it checked anything, so the pack "
+            "is unvalidated rather than failed"
+        )
         remediation = (
-            "a killed validator run is most often out of memory in the "
-            "container; give it more memory and re-run"
+            "most often the container ran out of memory; raise Docker's "
+            "memory limit (Docker Desktop: Settings > Resources, or docker "
+            "run's --memory) and re-run"
         )
     else:
         last = next((line.strip() for line in reversed(lines) if line.strip()), "")
@@ -434,6 +749,182 @@ def describe_sdk_failure(pack_name: str, returncode: int, output: str) -> Valida
         consequence=consequence,
         remediation=remediation,
     )
+
+
+# demisto-sdk's summary line when it names no failing code. A pass prints it so
+# too, and validate drops it then (SDK_VALIDATE_PASS_PATTERNS); a failure that
+# prints it - a BA102 for a file the SDK cannot parse - leaves the reader with
+# a summary that names nothing, so the codes are named after it.
+SDK_SUMMARY_WITHOUT_CODES = re.compile(
+    r"^The following errors were thrown as a part of this pr: \.$", re.M
+)
+
+# The keys holding an item's version range, as demisto-sdk's parsers read them
+# from a YAML and a JSON item. BA118, in the default selection, reads both of
+# every item as a version (packaging's Version), and one it cannot parse raises
+# inside the validator: the run dies before any finding, with a traceback
+# naming no file. Read first, so the file is named instead. An empty
+# toversion is not read - the SDK puts its default in its place - and nor is an
+# empty fromversion on an XSIAM item, which ContentItemXSIAM's validator
+# replaces with its minimum version. An empty fromversion on any other item is
+# read, and crashes the SDK.
+ITEM_VERSION_KEYS = {
+    ".yml": ("fromversion", "toversion"),
+    ".yaml": ("fromversion", "toversion"),
+    ".json": ("fromVersion", "toVersion"),
+}
+# The folders of demisto-sdk's ContentItemXSIAM items (content_graph/objects).
+XSIAM_ITEM_FOLDERS = {
+    "AssetsModelingRules", "CaseLayoutRules", "CorrelationRules", "LayoutRules",
+    "ModelingRules", "ParsingRules", "Triggers", "XDRCTemplates",
+    "XSIAMDashboards", "XSIAMReports",
+}
+# Folders inside a content folder that hold no content items.
+NON_ITEM_FOLDERS = {"test_data", "doc_files", "doc_imgs"}
+UNPARSEABLE_VERSION_RULE = "unparseable_item_version"
+
+
+def codes_unnamed_by_summary(output: str) -> list[str]:
+    """Return the codes a failed run reported, when its summary names none."""
+    output = ANSI_ESCAPE_PATTERN.sub("", output)
+    if not SDK_SUMMARY_WITHOUT_CODES.search(output):
+        return []
+    codes = []
+    for match in SDK_FINDING_LINE_PATTERN.finditer(output):
+        if match.group("code") not in codes:
+            codes.append(match.group("code"))
+    return codes
+
+
+def unparseable_item_versions(pack_path: Path) -> list[ValidationIssue]:
+    """Return a finding for each item version demisto-sdk could not parse.
+
+    Only content items are read: a file directly in a content folder, or in an
+    item's own folder beside it - not pack_metadata.json, release notes or
+    test data. A file that does not parse is left to demisto-sdk, which names
+    it itself.
+    """
+    issues = []
+    candidates = sorted(pack_path.glob("*/*")) + sorted(pack_path.glob("*/*/*"))
+    for path in candidates:
+        relative = path.relative_to(pack_path)
+        if not path.is_file() or path.suffix not in ITEM_VERSION_KEYS:
+            continue
+        if any(part.startswith(".") or part in NON_ITEM_FOLDERS for part in relative.parts):
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+            data = json.loads(text) if path.suffix == ".json" else yaml.safe_load(text)
+        except (OSError, UnicodeDecodeError, ValueError, yaml.YAMLError):
+            continue
+        if not isinstance(data, dict):
+            continue
+        defaulted_when_empty = (
+            ("toversion", "toVersion", "fromversion", "fromVersion")
+            if relative.parts[0] in XSIAM_ITEM_FOLDERS
+            else ("toversion", "toVersion")
+        )
+        for key in ITEM_VERSION_KEYS[path.suffix]:
+            value = data.get(key)
+            if not isinstance(value, str) or (key in defaulted_when_empty and not value):
+                continue
+            try:
+                Version(value)
+            except InvalidVersion:
+                issues.append(ValidationIssue(
+                    rule_name=UNPARSEABLE_VERSION_RULE,
+                    severity="error",
+                    file_path=f"{pack_path.name}/{relative.as_posix()}",
+                    message=f"{key} {value!r} is not a version",
+                    consequence=(
+                        "demisto-sdk reads it as a version and stops with a "
+                        "traceback naming no file, so none of its checks run "
+                        "on the pack"
+                    ),
+                    remediation=(
+                        f"set {key} to a version of the form X.Y.Z, for "
+                        "example 8.4.0"
+                        if key.startswith("from")
+                        else f"remove {key}, which leaves no upper bound, or "
+                        "set it to a version of the form X.Y.Z"
+                    ),
+                ))
+    return issues
+
+
+def describe_unread_pack(
+    pack_name: str, output: str, pack_path: Path | None = None,
+) -> ValidationIssue | None:
+    """Return a finding when demisto-sdk could not read the pack at all.
+
+    It says so in one logged line and then reports "All validations passed."
+    with exit code 0, so the run looked like a pass: a pack_metadata.json
+    saved with a byte-order mark, as Windows PowerShell 5.1 writes it,
+    validated and built clean while the SDK had checked nothing in it.
+
+    Args:
+        pack_name: The pack being validated.
+        output: demisto-sdk's stdout and stderr, combined.
+        pack_path: The pack's directory. Its pack_metadata.json is the usual
+            cause, and spellbook's own finding on it is what the fix names.
+
+    Returns:
+        The finding, or None when the SDK read the pack.
+    """
+    match = SDK_INVALID_CONTENT_PATH_PATTERN.search(
+        ANSI_ESCAPE_PATTERN.sub("", output)
+    )
+    if match is None:
+        return None
+    metadata_issues = (
+        XSIAMValidator(pack_path.parent)._check_pack_metadata_readable(pack_path)
+        if pack_path is not None else []
+    )
+    if metadata_issues:
+        cause = metadata_issues[0]
+        remediation = (
+            f"correct pack_metadata.json as its {cause.rule_name} finding says "
+            f"({cause.message}), and re-run"
+        )
+    else:
+        remediation = (
+            "demisto-sdk's lines above name the file it could not read; "
+            "correct it and re-run"
+        )
+    return ValidationIssue(
+        rule_name=SDK_PACK_UNREAD_RULE,
+        severity="error",
+        file_path=pack_name,
+        message=(
+            f"demisto-sdk could not read {match.group('path')} as a pack, so "
+            f"it checked nothing in it"
+        ),
+        consequence=(
+            "demisto-sdk still prints \"All validations passed.\" and exits 0, "
+            "so the pack is unvalidated rather than passed, and build "
+            "refuses it"
+        ),
+        remediation=remediation,
+    )
+
+
+def _findings_naming(pack_path: Path, fields: list[str]) -> list[ValidationIssue]:
+    """Return spellbook's own error findings on the pack that name one of fields.
+
+    A field matches a finding whose file is named after it or whose message
+    opens with it, ignoring case: `contributors` is CONTRIBUTORS.json, and
+    supported_modules_invalid's message opens with `supportedModules`.
+    """
+    wanted = [field.lower() for field in fields if field and not field.isdigit()]
+    return [
+        issue
+        for issue in XSIAMValidator(pack_path.parent).validate_pack(pack_path.name)
+        if issue.severity == "error" and any(
+            Path(issue.file_path).stem.lower() == field
+            or issue.message.lower().startswith(field)
+            for field in wanted
+        )
+    ]
 
 
 def unreachable_gitdir(content_root: Path) -> tuple[str, str] | None:
@@ -585,7 +1076,12 @@ def gitdir_unreachable_issue(
             break
         ups += 1
     levels = "one level" if ups == 1 else f"{ups} levels"
-    moved = "Outside Docker, it was moved or deleted"
+    # A clause about the host, not this run: read bare, "Outside Docker, it
+    # was moved or deleted" sounded like a statement of what had happened.
+    moved = (
+        "If the path is missing on the host too, the git directory was moved "
+        "or deleted"
+    )
 
     if kind == "worktree":
         repository = gitdir.rstrip("/").rsplit("/", 2)[0]
@@ -613,7 +1109,7 @@ def gitdir_unreachable_issue(
             f"spellbook outside Docker. Mounting the main checkout in place of "
             f"this worktree would use the main checkout's files, not this "
             f"worktree's. {moved}: `git worktree repair` in the main repository "
-            f"relinks a moved one"
+            f"relinks a moved worktree"
         )
     elif kind == "relative-worktree":
         message = (
@@ -627,7 +1123,7 @@ def gitdir_unreachable_issue(
             f"worktree alone, and set -w to the worktree inside it, e.g. "
             f"-v \"<that directory>:/work\" -w \"/work/<the worktree's path in "
             f"it>\". {moved}: `git worktree repair` in the "
-            f"main repository relinks a moved one"
+            f"main repository relinks a moved worktree"
         )
     elif kind == "windows-worktree":
         message = (
@@ -639,7 +1135,7 @@ def gitdir_unreachable_issue(
             "looks for it, so no -v fixes this: run spellbook outside Docker, "
             "from source, or run it on a checkout that is not a worktree, such "
             f"as a clone of the repository. {moved}: `git worktree repair` in "
-            "the main repository relinks a moved one"
+            "the main repository relinks a moved worktree"
         )
     elif kind == "windows":
         # Not a worktree, so `git worktree repair` does nothing and "use a
@@ -751,10 +1247,18 @@ def remove_temporary_git_dir(git_dir: Path) -> ValidationIssue | None:
         if not os.path.lexists(git_dir):
             return None
 
+    # Named relative to where spellbook ran: in the image that is the content
+    # directory, and /content/... is a path only the container has.
+    shown = display_path(git_dir)
+    place = (
+        f".git in your content directory ({git_dir} as spellbook saw it)"
+        if shown == ".git" else shown
+    )
+    content_dir = display_path(git_dir.parent)
     return ValidationIssue(
         rule_name=TEMPORARY_GIT_CLEANUP_RULE,
         severity="warning",
-        file_path=str(git_dir),
+        file_path=shown,
         message=(
             "could not remove the temporary git repository spellbook created "
             f"for demisto-sdk after {TEMPORARY_GIT_REMOVE_ATTEMPTS} attempts"
@@ -762,16 +1266,72 @@ def remove_temporary_git_dir(git_dir: Path) -> ValidationIssue | None:
         ),
         consequence=(
             "until it is deleted, every later validate or upload - including "
-            f"the rest of a validate-all - treats {git_dir.parent} as a git "
+            f"the rest of a validate-all - treats "
+            f"{'the content directory' if content_dir == '.' else content_dir} as a git "
             "repository instead of creating a fresh temporary one: a complete "
             "leftover is reused, and one the removal emptied part-way fails "
             "every run"
         ),
         remediation=(
-            f"delete {git_dir} by hand before the next run; it holds only "
+            f"delete {place} by hand before the next run; it holds only "
             "spellbook's temporary commit, so nothing of yours is lost"
         ),
     )
+
+
+# git names the refused repository as `... in repository at '<path>'`.
+UNSAFE_REPOSITORY_PATH = re.compile(r"repository at '([^']+)'")
+
+
+def unsafe_repository_issue(file_path: str, refusal: str) -> ValidationIssue:
+    """A finding for git refusing a repository another user owns.
+
+    The fix outside Docker comes first, as git itself gives it. The image
+    marks every path safe in its system gitconfig, which a mounted
+    ~/.gitconfig adds to rather than replaces, so in the image this means
+    that file was not read at all.
+    """
+    reason = refusal[len("fatal: "):] if refusal.startswith("fatal: ") else refusal
+    match = UNSAFE_REPOSITORY_PATH.search(refusal)
+    path = match.group(1) if match else "<the repository's path>"
+    return ValidationIssue(
+        rule_name="sdk_git_unsafe_repository",
+        severity="error",
+        file_path=file_path,
+        message=f"git refused to read the content repository: {reason}",
+        consequence=(
+            "git will not read a repository another user owns until it is "
+            "marked safe, and demisto-sdk reads it next, so the pack cannot "
+            "be validated; the repository itself is fine"
+        ),
+        remediation=(
+            f"outside Docker, mark it safe: git config --global --add "
+            f"safe.directory {path}. The image already marks every path safe "
+            f"in its system gitconfig, so in Docker this means that file was "
+            f"not read (GIT_CONFIG_NOSYSTEM or GIT_CONFIG_SYSTEM is set): "
+            f"unset it, or pass -e GIT_CONFIG_COUNT=1 -e "
+            f"GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0='*'"
+        ),
+    )
+
+
+class _NoZip:
+    """build's result for a pack built as configured, without a zip.
+
+    packaging.create_zip: false is a documented switch, and build reported
+    it as "Build failed", exit 1, after validation had passed; build --all
+    counted every pack as failed. This is a success with no file to name,
+    so it is true, and None stays the failure it was.
+    """
+
+    def __bool__(self) -> bool:
+        return True
+
+    def __repr__(self) -> str:
+        return "NO_ZIP"
+
+
+NO_ZIP = _NoZip()
 
 
 class UnreadablePackMetadata(Exception):
@@ -794,12 +1354,25 @@ class UnreadablePackMetadata(Exception):
     """
 
 
+# A HOME for demisto-sdk when the user's own cannot be written; made once a run.
+_fallback_home: str | None = None
+
+
 def sdk_environment(content_root: Path) -> dict[str, str]:
     """Return the environment demisto-sdk runs in.
 
     The content root, which it otherwise resolves wrongly, and the warning
     filters in SDK_WARNING_FILTERS ahead of any the caller set.
+
+    And a HOME it can write. demisto-sdk creates ~/.demisto-sdk for its log
+    before anything else, and README_CICD.md's fix for a runner whose UID is
+    not 1000 - docker run --user $(id -u):$(id -g) - gives a user the image
+    has no entry for, whose HOME is /. Every validating run then crashed on
+    "Permission denied: '/.demisto-sdk'" as an SDK fault. A HOME that cannot
+    be written is replaced, for demisto-sdk only, by a temporary directory,
+    removed when spellbook exits.
     """
+    global _fallback_home
     env = os.environ.copy()
     env["CONTENT_PATH"] = str(content_root)
     env["DEMISTO_SDK_CONTENT_PATH"] = str(content_root)
@@ -807,6 +1380,12 @@ def sdk_environment(content_root: Path) -> dict[str, str]:
     env["PYTHONWARNINGS"] = (
         f"{SDK_WARNING_FILTERS},{inherited}" if inherited else SDK_WARNING_FILTERS
     )
+    home = env.get("HOME")
+    if home is not None and not os.access(home, os.W_OK):
+        if _fallback_home is None or not os.access(_fallback_home, os.W_OK):
+            _fallback_home = tempfile.mkdtemp(prefix="spellbook-home-")
+            atexit.register(shutil.rmtree, _fallback_home, ignore_errors=True)
+        env["HOME"] = _fallback_home
     return env
 
 
@@ -828,40 +1407,28 @@ class PackBuilder:
         # --json caller needs them as data rather than as prose on stderr.
         self.last_stage_issues: list[ValidationIssue] = []
         self.last_failed_stages: list[str] = []
+        # The stages it did not run because spellbook.yaml switched them off.
+        self.last_skipped_stages: list[str] = []
+        self._config_warned = False
 
         repo_root = self.base_dir.resolve()
 
-        raw_packs_dir = self.config.get("packs_directory", "Packs")
-        resolved_packs = (self.base_dir / raw_packs_dir).resolve()
-        try:
-            resolved_packs.relative_to(repo_root)
-        except ValueError:
-            raise ValueError(
-                f"packs_directory '{raw_packs_dir}' resolves outside the content repository"
-            )
-        self.packs_dir = resolved_packs
-
-        raw_artifacts_dir = self.config.get("artifacts_directory", "artifacts")
-        resolved_artifacts = (self.base_dir / raw_artifacts_dir).resolve()
-        try:
-            resolved_artifacts.relative_to(repo_root)
-        except ValueError:
-            raise ValueError(
-                f"artifacts_directory '{raw_artifacts_dir}' resolves outside the content repository"
-            )
-        self.artifacts_dir = resolved_artifacts
+        self.packs_dir = directory_inside(
+            config_path, repo_root, "packs_directory",
+            self.config.get("packs_directory", "Packs"),
+        )
+        self.artifacts_dir = directory_inside(
+            config_path, repo_root, "artifacts_directory",
+            self.config.get("artifacts_directory", "artifacts"),
+        )
 
         self.version_manager = VersionManager(
             self.config.get("version_tag_pattern", "{pack_name}-v{version}")
         )
 
     def _load_config(self, config_path: str) -> dict:
-        """Load configuration from YAML file."""
-        path = Path(config_path)
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
-        return {}
+        """Load configuration from YAML file; raises InvalidConfig."""
+        return load_config(config_path)
     
     def check_config_exists(self) -> bool:
         """Check if the configuration file exists."""
@@ -904,7 +1471,8 @@ class PackBuilder:
             candidate.relative_to(self.packs_dir.resolve())
         except ValueError:
             raise ValueError(
-                f"pack_name '{pack_name}' resolves outside the packs directory"
+                f"Invalid pack name '{pack_name}': it points outside "
+                f"{self.packs_dir.name}/"
             )
         return candidate
 
@@ -935,15 +1503,48 @@ class PackBuilder:
         try:
             exists = self.pack_exists(pack_name)
         except ValueError as exc:
-            click.echo(f"[ERROR] Invalid pack name: {exc}")
+            click.echo(f"[ERROR] {exc}. Give the pack's folder name, for example MyPack.")
             raise SystemExit(1)
         if not exists:
-            available = self.discover_packs()
+            pack_path = self.get_pack_path(pack_name)
+            # Named as the configured packs_directory, not always "Packs/".
+            packs_dir = self.config.get("packs_directory", "Packs").rstrip("/")
+            if pack_path.is_dir():
+                # A folder is there: "not found" hid that it lacks its metadata.
+                click.echo(
+                    f"[ERROR] {packs_dir}/{pack_name} has no pack_metadata.json, "
+                    f"so it is not a pack"
+                )
+                # The files create writes over, whatever they hold, of those
+                # that are there. It keeps an existing .pack-ignore,
+                # .secrets-ignore and CONTRIBUTORS.json, so only the README
+                # is lost.
+                replaced = [
+                    name for name in ("README.md",)
+                    if (pack_path / name).exists()
+                ]
+                listed = (
+                    ", ".join(replaced[:-1]) + " and " + replaced[-1]
+                    if len(replaced) > 1 else "".join(replaced)
+                )
+                click.echo(
+                    f"  Restore pack_metadata.json, or run spellbook create "
+                    f"{pack_name}{config_flag(self.config_path)} to scaffold it again"
+                    + (f" (that writes over its {listed})" if replaced else "")
+                )
+                raise SystemExit(1)
+            # Every pack this accepts by name, the sample packs that discovery
+            # leaves out included: SamplePack is a pack, so "No packs found"
+            # was untrue while it was there.
+            available = sorted(
+                entry.name for entry in self.packs_dir.iterdir()
+                if entry.is_dir() and (entry / "pack_metadata.json").exists()
+            ) if self.packs_dir.is_dir() else []
             click.echo(f"[ERROR] Pack '{pack_name}' not found")
             if available:
                 click.echo(f"Available packs: {', '.join(available)}")
             else:
-                click.echo("No packs found in Packs/ directory")
+                click.echo(f"No packs found in {packs_dir}/")
             raise SystemExit(1)
 
     # Organisation-level facts that should be identical in every pack. Each is
@@ -999,23 +1600,33 @@ class PackBuilder:
                 "configured": configured,
             })
 
-        # CONTRIBUTORS.json is a sibling file rather than a metadata field, but
-        # it is the same kind of fact and the same fill-only rule applies.
+        # CONTRIBUTORS.json is a sibling file rather than a metadata field.
+        # spellbook.yaml holds no contributors setting, so only a missing or
+        # empty file is filled, with the scaffold's default credit; a filled
+        # one is the author's and is never compared with that default.
         contributors_path = pack_path / "CONTRIBUTORS.json"
         current_contributors = None
         if contributors_path.is_file():
+            # A file that is there but does not parse is the author's, with a
+            # typo in it: refused like an unreadable pack_metadata.json, so
+            # the pack is skipped and nothing is written. Reading it as empty
+            # replaced the author's credit with the default one.
             try:
-                current_contributors = json.loads(
-                    contributors_path.read_text(encoding="utf-8-sig")
-                )
-            except (json.JSONDecodeError, UnicodeDecodeError, OSError):
-                current_contributors = None
+                text = contributors_path.read_text(encoding="utf-8-sig")
+            except (OSError, UnicodeDecodeError) as error:
+                raise UnreadablePackMetadata(
+                    f"{contributors_path}: could not be read ({error})"
+                ) from error
+            try:
+                current_contributors = json.loads(text) if text.strip() else None
+            except json.JSONDecodeError as error:
+                raise UnreadablePackMetadata(
+                    f"{contributors_path}: is not valid JSON ({error})"
+                ) from error
 
         default_contributors = list(DEFAULT_CONTRIBUTORS)
         if not current_contributors:
             contributors_action = "fill"
-        elif current_contributors != default_contributors:
-            contributors_action = "differs"
         else:
             contributors_action = "set"
 
@@ -1066,11 +1677,20 @@ class PackBuilder:
             raise UnreadablePackMetadata(f"{metadata_path}: is empty")
 
         try:
-            return json.loads(content)
+            metadata = json.loads(content)
         except json.JSONDecodeError as error:
             raise UnreadablePackMetadata(
                 f"{metadata_path}: is not valid JSON ({error})"
             ) from error
+        # Valid JSON that is not an object - [] or "x" - has no fields to
+        # read, and every caller's .get() crashed on it with a traceback.
+        if not isinstance(metadata, dict):
+            kind = {list: "an array", str: "a string", bool: "a boolean",
+                    type(None): "null"}.get(type(metadata), "a number")
+            raise UnreadablePackMetadata(
+                f"{metadata_path}: must be a JSON object, not {kind}"
+            )
+        return metadata
 
     def update_pack_metadata(
         self,
@@ -1137,6 +1757,7 @@ class PackBuilder:
         # pack's findings as this one's.
         self.last_stage_issues = []
         self.last_failed_stages = []
+        self.last_skipped_stages = []
         # The temporary repository, when one is made, is removed here and
         # only here, around the whole run: the removal used to start at the
         # demisto-sdk call, so a Ctrl-C during `git add` or `git commit` left
@@ -1144,13 +1765,31 @@ class PackBuilder:
         # own. A leftover is a warning, not a failure: the run itself was
         # sound, but the next one would quietly reuse what it left behind.
         temporary_git: list[Path] = []
+        cancelled = False
         try:
             return self._validate_pack(pack_name, quiet, verbose, temporary_git)
+        except KeyboardInterrupt:
+            # Ctrl-C, or docker stop through spellbook's SIGTERM handler.
+            # Left to click, it ended on a bare "Aborted!" that said nothing
+            # of the repository this run had made.
+            cancelled = True
         finally:
+            removed = bool(temporary_git)
             for git_dir in temporary_git:
                 leftover = remove_temporary_git_dir(git_dir)
                 if leftover:
+                    removed = False
                     self._emit(leftover, quiet)
+            if cancelled:
+                click.echo("", err=quiet)
+                click.echo(
+                    "[INFO] Cancelled; the temporary git repository was removed"
+                    if removed else "[INFO] Cancelled",
+                    err=quiet,
+                )
+        # Only a cancelled run gets here. 130 is the shell's code for an
+        # interrupted command.
+        raise SystemExit(130)
 
     def _validate_pack(
         self, pack_name: str, quiet: bool, verbose: bool, temporary_git: list[Path]
@@ -1162,8 +1801,16 @@ class PackBuilder:
         leave one too.
         """
         validation_config = self.config.get("validation", {})
+        self._warn_about_ignored_validation_options(validation_config, quiet)
         if not validation_config.get("enabled", True):
-            click.echo(f"Validation disabled, skipping {pack_name}", err=quiet)
+            # Said, and recorded, so no caller reports a pass for stages
+            # that never ran; spellbook's own checks still run.
+            click.echo(
+                f"[WARN] {pack_name}: validation.enabled is false in "
+                f"{self.config_path.name}; demisto-sdk, lint and unit tests "
+                f"did not run", err=quiet,
+            )
+            self.last_skipped_stages = [STAGE_PYTHON_LINT, STAGE_UNIT_TESTS, STAGE_SDK]
             return True
 
         pack_path = self.get_pack_path(pack_name)
@@ -1174,13 +1821,64 @@ class PackBuilder:
         ruff_passed = run_ruff_check(pack_path, issues=self.last_stage_issues)
         if not ruff_passed:
             self.last_failed_stages.append(STAGE_PYTHON_LINT)
+        unparsed = [] if ruff_passed else unparsable_files(pack_path)
 
         # Run the pack's own unit tests the way the pipeline does. Same
         # reasoning as the lint above: validate does not run them, so a pack
-        # could pass here and fail the pipeline's test stage.
-        tests_passed = run_pack_tests(pack_path, issues=self.last_stage_issues)
+        # could pass here and fail the pipeline's test stage. A package
+        # whose code ruff could not parse is left out: pytest could not
+        # import it, and would report the same syntax error a third time.
+        untestable = [
+            package for package in find_testable_packages(pack_path)
+            if any(package in (pack_path / name).parents for name in unparsed)
+        ]
+        tests_passed = run_pack_tests(
+            pack_path, issues=self.last_stage_issues, skip=untestable
+        )
         if not tests_passed:
             self.last_failed_stages.append(STAGE_UNIT_TESTS)
+        elif untestable:
+            # Left out, not run: --json said neither, though the [INFO] below does.
+            self.last_skipped_stages.append(STAGE_UNIT_TESTS)
+        if unparsed:
+            them = "it" if len(unparsed) == 1 else "them"
+            skipped = (
+                f" and the unit tests of {', '.join(p.name for p in untestable)} did not run"
+                if untestable else ""
+            )
+            click.echo(
+                f"[INFO] {pack_name}: {', '.join(unparsed)} "
+                f"{'does' if len(unparsed) == 1 else 'do'} not parse (python_lint above), "
+                f"so ruff format did not check {them}{skipped}",
+                err=quiet,
+            )
+
+        # demisto-sdk crashes on this before it checks anything, with a
+        # finding that names no file and says not to edit content; named
+        # here, with the file and its fix, and the SDK not run.
+        percent = pack_ignore_percent_issue(pack_path)
+        if percent is not None:
+            self._emit(percent, quiet)
+            self.last_failed_stages.append(STAGE_SDK)
+            return False
+
+        # demisto-sdk would only crash on these, naming no file, so they are
+        # named here and the SDK is not run until they are fixed.
+        bad_versions = unparseable_item_versions(pack_path)
+        if bad_versions:
+            for issue in bad_versions:
+                self._emit(issue, quiet)
+            # As after a crash: the stand-ins need nothing from the SDK, so
+            # their errors are named now rather than on the next run.
+            for stand_in in SDK_DEFAULTS_CHECKED_NATIVELY.values():
+                for issue in stand_in(pack_path):
+                    if issue.severity == "error":
+                        self._emit(issue, quiet)
+            self.last_failed_stages.append(STAGE_SDK)
+            click.echo(failed_stages_line(
+                pack_name, self.last_failed_stages, not_run=self._stages_not_run(),
+            ), err=quiet)
+            return False
 
         content_root = pack_path.parent.parent.resolve()
         
@@ -1221,32 +1919,56 @@ class PackBuilder:
             except subprocess.CalledProcessError as e:
                 # Continuing here produced a raw GitPython traceback from every
                 # pack in the run, naming nothing useful. The git stderr does
-                # name the cause - typically one unreadable file, or a content
-                # directory that is git-init-ed but has no commit, which is the
-                # state spellbook's own init instructions leave between steps.
+                # name the cause, typically one file git cannot read. This is
+                # reached only with no .git at all, so a repository with no
+                # commit is not among the causes. git's lines are kept in the
+                # message, tagged and in --json, not printed after the rule.
                 detail = (e.stderr or b"").decode("utf-8", "replace").strip()
-                first = detail.splitlines()[0] if detail else ""
+                said = "; ".join(line.strip() for line in detail.splitlines()[:5] if line.strip())
+                unreadable = GIT_UNREADABLE_FILE_PATTERN.search(detail)
+                if unreadable:
+                    name = unreadable.group("open") or unreadable.group("index")
+                    remediation = (
+                        f"make {name} readable by the user spellbook runs as "
+                        f"(in Docker, the container's user, uid 1000), or "
+                        f"delete it, or list it in .gitignore, and re-run"
+                    )
+                elif "Read-only file system" in detail:
+                    remediation = (
+                        "validate makes a temporary .git in the content "
+                        "directory, which is mounted read-only: mount it "
+                        "read-write, or commit the content to a repository of "
+                        "your own first, and re-run"
+                    )
+                elif not os.access(content_root, os.W_OK):
+                    # README_CICD's per-folder mounts, run as the runner's
+                    # UID, leave /content the image's own directory, which
+                    # that UID cannot write; the advice above blamed a file
+                    # or a missing commit.
+                    remediation = (
+                        "this user cannot write the content directory, "
+                        "where the temporary repository goes; run as a user "
+                        "who can (in Docker, per-folder mounts leave /content "
+                        "as the image's own directory, which belongs to UID "
+                        "1000), or mount the whole checkout, .git included, "
+                        "so none is needed"
+                    )
+                else:
+                    remediation = "git's error names the cause; fix it and re-run"
                 self._emit(ValidationIssue(
                     rule_name="sdk_git_setup_failed",
                     severity="error",
                     file_path=pack_name,
                     message=(
                         "could not prepare the temporary git repository "
-                        "demisto-sdk requires" + (f": {first}" if first else "")
+                        "demisto-sdk requires" + (f": {said}" if said else "")
                     ),
                     consequence=(
                         "demisto-sdk cannot run without it, so the pack is "
                         "unvalidated; this is a failure rather than a skip"
                     ),
-                    remediation=(
-                        "the git error names the cause - typically one "
-                        "unreadable file, or a content directory that is "
-                        "git-init-ed but has no commit; fix that, or commit "
-                        "the content, and re-run"
-                    ),
+                    remediation=remediation,
                 ), quiet)
-                for line in detail.splitlines()[1:5]:
-                    click.echo(f"        {line}", err=quiet)
                 # validate_pack removes the repository on the way out. Left
                 # behind, a .git with no commit makes every later run skip
                 # setup and crash the SDK - so fixing the cause would no
@@ -1275,6 +1997,12 @@ class PackBuilder:
             # state spellbook's own setup instructions pass through - so it is
             # named here, with its fix, rather than reported as an SDK fault.
             head_problem = self._unresolved_head(content_root)
+            # git refusing a repository another user owns was reported as
+            # "no commit git can resolve", with advice to commit.
+            if head_problem is not None and "dubious ownership" in head_problem:
+                self._emit(unsafe_repository_issue(pack_name, head_problem), quiet)
+                self.last_failed_stages.append(STAGE_SDK)
+                return False
             if head_problem is not None:
                 self._emit(ValidationIssue(
                     rule_name="sdk_git_head_unresolved",
@@ -1308,10 +2036,6 @@ class PackBuilder:
             "-sv", ",".join(SDK_SELECTED_VALIDATIONS),
         ]
 
-        skip_checks = validation_config.get("skip_checks", [])
-        for check in skip_checks:
-            cmd.extend(["--skip-pack-dependencies"])
-
         env = sdk_environment(content_root)
 
         try:
@@ -1325,20 +2049,34 @@ class PackBuilder:
             # What is shown, not what is parsed: findings and crashes are read
             # from the whole output below.
             shown = result.stdout or ""
+            if not verbose:
+                # The chatter upload already drops - "Could not get repository
+                # properties" six times per pack in a repository with no
+                # origin remote, the README's own first-run state.
+                shown = drop_noise(shown, SDK_NOISE_PATTERNS)
             if result.returncode == 0 and not verbose:
                 shown = drop_noise(shown, SDK_VALIDATE_PASS_PATTERNS)
+            if not verbose:
+                shown = drop_noise(shown, SDK_VALIDATE_HINT_PATTERNS)
             click.echo(shown, nl=False, err=quiet)
             if result.stderr:
                 click.echo(result.stderr, nl=False, err=True)
 
             output = f"{result.stdout or ''}\n{result.stderr or ''}"
-            # The SDK already printed these; collected, not echoed again.
-            self.last_stage_issues.extend(
-                parse_sdk_findings(output, self.packs_dir.name)
-            )
-            crash = describe_sdk_failure(pack_name, result.returncode, output)
+            # The SDK already printed these; collected, not echoed again -
+            # except those spellbook says more about than the SDK's line did.
+            collected, restated = sdk_stage_findings(output, self.packs_dir.name, pack_path)
+            self.last_stage_issues.extend(collected)
+            for issue in restated:
+                self._emit(issue, quiet)
+            crash = describe_sdk_failure(pack_name, result.returncode, output, pack_path)
             if crash:
                 self._emit(crash, quiet)
+            # Named on the stage line below, when its summary named none.
+            unnamed = codes_unnamed_by_summary(output) if result.returncode else []
+            unread = describe_unread_pack(pack_name, output, pack_path)
+            if unread:
+                self._emit(unread, quiet)
 
             # Part of this stage, not of the xsiam checks: see
             # SDK_DEFAULTS_CHECKED_NATIVELY. Run even when the SDK crashed,
@@ -1352,22 +2090,22 @@ class PackBuilder:
             for issue in stand_in_errors:
                 self._emit(issue, quiet)
 
-            if result.returncode != 0 or stand_in_errors:
+            if result.returncode != 0 or stand_in_errors or unread:
                 self.last_failed_stages.append(STAGE_SDK)
 
-            if result.returncode == 0 and not stand_in_errors:
-                if not ruff_passed:
-                    click.echo(f"Validation failed for {pack_name} (Python lint)", err=quiet)
-                    return False
-                if not tests_passed:
-                    click.echo(f"Validation failed for {pack_name} (unit tests)", err=quiet)
-                    return False
-                click.echo(f"Validation passed for {pack_name}", err=quiet)
+            if not self.last_failed_stages:
+                # Only these stages passed: spellbook's own checks follow, and
+                # can still fail the pack, so this is no verdict on it.
+                click.echo(f"demisto-sdk passed for {pack_name}", err=quiet)
                 self._check_gitkeep_files(pack_name, quiet)
                 return True
-            else:
-                click.echo(f"Validation failed for {pack_name}", err=quiet)
-                return False
+            # It named the first failed stage only, and none at all when
+            # demisto-sdk failed too; --json's failed_stages had them all.
+            click.echo(failed_stages_line(
+                pack_name, self.last_failed_stages, sdk_codes=unnamed,
+                not_run=self._stages_not_run(),
+            ), err=quiet)
+            return False
         except FileNotFoundError:
             # Previously a [WARN] and a pass. A missing demisto-sdk is not a
             # clean pack: it is the validation gate absent, and returning the
@@ -1391,6 +2129,30 @@ class PackBuilder:
             ), quiet)
             self.last_failed_stages.append(STAGE_SDK)
             return False
+
+    def _warn_about_ignored_validation_options(self, validation_config: dict, quiet: bool) -> None:
+        """Name, once per run, a validation option spellbook does not act on.
+
+        skip_checks became --skip-pack-dependencies once per entry, a flag
+        demisto-sdk ignores; allow_warnings was never read. Warnings never
+        fail validate, so allow_warnings: true is what happens anyway, and
+        only false is named.
+        """
+        if self._config_warned:
+            return
+        self._config_warned = True
+        name = self.config_path.name
+        if validation_config.get("skip_checks"):
+            click.echo(
+                f"[WARN] validation.skip_checks in {name} is not supported and "
+                f"was ignored; to suppress a demisto-sdk code for a pack, list "
+                f"it in that pack's .pack-ignore", err=quiet,
+            )
+        if validation_config.get("allow_warnings") is False:
+            click.echo(
+                f"[WARN] validation.allow_warnings in {name} is not supported "
+                f"and was ignored; warnings never fail validate", err=quiet,
+            )
 
     @staticmethod
     def _unresolved_head(content_root: Path) -> str | None:
@@ -1417,7 +2179,19 @@ class PackBuilder:
                 return None
             if result.returncode == 0:
                 return None
+            # A repository git refuses for its owner stays refused: there is
+            # nothing to wait out.
+            if "dubious ownership" in (result.stderr or ""):
+                break
         return (result.stderr or "").strip().splitlines()[0] if result.stderr else ""
+
+    def _stages_not_run(self) -> list[str]:
+        """The failed stages whose findings say they did not run, not that they failed."""
+        if STAGE_UNIT_TESTS in self.last_failed_stages and unit_tests_did_not_run(
+            self.last_stage_issues
+        ):
+            return [STAGE_UNIT_TESTS]
+        return []
 
     def _emit(self, issue: ValidationIssue, quiet: bool) -> None:
         """Print a stage finding in the tagged shape and keep it for --json."""
@@ -1451,6 +2225,10 @@ class PackBuilder:
             return
 
         count = len(folders)
+        # Kept for --json, as every other stage finding is: printed directly,
+        # it never reached --json, which reported a clean pack. Printed
+        # without _emit's closing blank line: it is the last thing the stages
+        # print, and validate adds its own blank line after it.
         issue = ValidationIssue(
             rule_name="gitkeep_present",
             severity="warning",
@@ -1468,6 +2246,7 @@ class PackBuilder:
                 "folders that stay empty"
             ),
         )
+        self.last_stage_issues.append(issue)
         click.echo("", err=quiet)
         for line in render_issue(issue, "WARN"):
             click.echo(line, err=quiet)
@@ -1492,19 +2271,19 @@ class PackBuilder:
         """
         packaging_config = self.config.get("packaging", {})
         if not packaging_config.get("create_zip", True):
-            click.echo(f"Zip creation disabled, skipping {pack_name}")
-            return None
+            click.echo(f"[INFO] {pack_name}: no zip created (packaging.create_zip is false)")
+            return NO_ZIP
 
         pack_path = self.get_pack_path(pack_name)
         if not pack_path.exists():
-            click.echo(f"Pack not found: {pack_name}")
+            click.echo(f"[FAIL] Build failed for {pack_name}: pack not found")
             return None
 
         if output_dir is None:
             output_dir = self.artifacts_dir
 
         if output_dir is None:
-            click.echo(f"No output directory configured for {pack_name}")
+            click.echo(f"[FAIL] Build failed for {pack_name}: no output directory configured")
             return None
 
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -1515,23 +2294,48 @@ class PackBuilder:
         zip_name = f"{pack_name}-v{version}.zip"
         zip_path = output_dir / zip_name
 
+        # Symlinks stay out of the zip. A linked folder was dropped without a
+        # word, and a linked file got a [WARN] that named no pack.
+        left_out: list[str] = []
         try:
             with zipfile.ZipFile(zip_path, 'w', zipfile.ZIP_DEFLATED) as zipf:
                 for root, dirs, files in os.walk(pack_path, followlinks=False):
-                    dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(root, d))]
+                    linked = [d for d in dirs if os.path.islink(os.path.join(root, d))]
+                    left_out += sorted(
+                        Path(os.path.relpath(os.path.join(root, d), pack_path)).as_posix() + "/"
+                        for d in linked
+                    )
+                    dirs[:] = [d for d in dirs if d not in linked]
                     for file in files:
                         file_path = os.path.join(root, file)
                         if os.path.islink(file_path):
-                            click.echo(f"[WARN] Skipping symlink during packaging: {os.path.relpath(file_path, pack_path)}")
+                            left_out.append(Path(os.path.relpath(file_path, pack_path)).as_posix())
                             continue
                         arcname = os.path.relpath(file_path, pack_path)
                         zipf.write(file_path, arcname)
 
-            click.echo(f"Created package: {zip_path}")
+            if left_out:
+                issue = ValidationIssue(
+                    rule_name="symlink_left_out",
+                    severity="warning",
+                    file_path=pack_name,
+                    message=f"symlinks left out of the zip: {', '.join(sorted(left_out))}",
+                    consequence=(
+                        "the zip holds only the pack's own files, so what the "
+                        "links point at reaches neither the tenant nor the store"
+                    ),
+                    remediation=(
+                        "replace each link with a copy of what it points at, "
+                        "or delete it if the pack does not need it"
+                    ),
+                )
+                for line in render_issue(issue, "WARN"):
+                    click.echo(line)
+            click.echo(f"Created package: {display_path(zip_path)}")
             return zip_path
 
         except Exception as e:
-            click.echo(f"Failed to create package for {pack_name}: {e}")
+            click.echo(f"[FAIL] Build failed for {pack_name}: could not write the zip: {e}")
             if zip_path.exists():
                 zip_path.unlink()
             return None
@@ -1540,7 +2344,8 @@ class PackBuilder:
         self,
         pack_name: str,
         validate: bool = True,
-        verbose: bool = False
+        verbose: bool = False,
+        pack_checks=None,
     ) -> Path | None:
         """
         Build a complete pack (validate and package).
@@ -1549,6 +2354,10 @@ class PackBuilder:
             pack_name: Name of the pack to build.
             validate: Whether to run validation.
             verbose: Show what validation otherwise leaves out.
+            pack_checks: Run with the pack's name under its banner, when
+                validating: checks that print their findings and do not
+                block the build. Returns a line to end the pack on once it
+                is built, or None.
 
         Returns:
             Path to created zip file, or None if build failed.
@@ -1557,21 +2366,47 @@ class PackBuilder:
         click.echo(f"Building pack: {pack_name}")
         click.echo(f"{'='*60}")
 
-        metadata = self.read_pack_metadata(pack_name)
+        despite = pack_checks(pack_name) if validate and pack_checks else None
+
+        try:
+            metadata = self.read_pack_metadata(pack_name)
+        except UnreadablePackMetadata as error:
+            # A failure of this pack, not of the run: build --all stopped
+            # here and never built or named the packs after it. The refusal
+            # it printed was written for commands that write the file, and
+            # the xsiam checks, when they ran, have named the problem above.
+            reason = (
+                "cannot be read (see above)" if validate and pack_checks
+                else str(error).split(": ", 1)[-1]
+            )
+            click.echo(f"[FAIL] Build failed for {pack_name}: pack_metadata.json {reason}")
+            return None
         version = metadata.get("currentVersion", "1.0.0")
         click.echo(f"Version: {version}")
 
         if validate:
             if not self.validate_pack(pack_name, verbose=verbose):
-                click.echo(f"Build failed for {pack_name}: validation errors")
+                click.echo(f"[FAIL] Build failed for {pack_name}: validation errors")
                 return None
 
-        return self.package_pack(pack_name)
+        if not self.config.get("packaging", {}).get("create_zip", True):
+            validated = validate and self.config.get("validation", {}).get("enabled", True)
+            click.echo(
+                f"[INFO] {pack_name}: {'validated; ' if validated else ''}no zip created "
+                f"(packaging.create_zip is false)"
+            )
+            result = NO_ZIP
+        else:
+            result = self.package_pack(pack_name)
+        if result and despite:
+            click.echo(despite)
+        return result
 
     def build_all_packs(
         self,
         validate: bool = True,
-        verbose: bool = False
+        verbose: bool = False,
+        pack_checks=None,
     ) -> dict[str, Path | None]:
         """
         Build all discovered packs.
@@ -1579,6 +2414,7 @@ class PackBuilder:
         Args:
             validate: Whether to run validation.
             verbose: Show what validation otherwise leaves out.
+            pack_checks: As build_pack takes it, run for each pack.
 
         Returns:
             Dictionary mapping pack names to their zip file paths.
@@ -1590,7 +2426,8 @@ class PackBuilder:
             results[pack_name] = self.build_pack(
                 pack_name,
                 validate=validate,
-                verbose=verbose
+                verbose=verbose,
+                pack_checks=pack_checks,
             )
 
         return results

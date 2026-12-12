@@ -16,6 +16,8 @@ import click
 import yaml
 
 from . import HOUSE_FROM_VERSION
+from .config import directory_inside, load_config
+from .sdk_console import display_path
 
 
 # The author image is bundled inside the package so it ships in both the
@@ -38,6 +40,39 @@ AUTHOR_IMAGE_SOURCE = Path(__file__).parent / "assets" / AUTHOR_IMAGE_FILENAME
 # an unedited pack credits the maintainer, and anyone who wants different
 # credit edits one line. The address is a role account, not a personal one.
 DEFAULT_CONTRIBUTORS = ["Simon Sigre (packs@gocortex.io)"]
+
+# Characters git refuses in a ref name (git check-ref-format), and so in the
+# pack's version tag, <name>-vX.Y.Z, besides the slash and whitespace that
+# pack_name_problem names on their own.
+GIT_REF_FORBIDDEN = set("~^:?*[\\")
+
+
+def pack_name_problem(pack_name: str) -> str | None:
+    """Return why pack_name cannot name a pack, or None when it can.
+
+    create accepted "" (scaffolding into Packs/ itself), "Outer/Inner" (a
+    nested pack no bulk command finds) and "My Pack" (whose version tag is
+    not a valid git ref), and reported [OK] for each.
+    """
+    if pack_name in ("", "."):
+        return "give the pack a name, such as MyPack"
+    if "/" in pack_name or "\\" in pack_name or any(c.isspace() for c in pack_name):
+        return (
+            "a pack name is a single folder name with no slash or space "
+            "(its version tag, <name>-vX.Y.Z, must be a valid git tag)"
+        )
+    if pack_name == "..":
+        return None  # refused by create_pack as pointing outside Packs/
+    if (
+        any(c in GIT_REF_FORBIDDEN or ord(c) < 32 or ord(c) == 127 for c in pack_name)
+        or ".." in pack_name or "@{" in pack_name or pack_name.startswith(".")
+    ):
+        return (
+            f"its version tag, {pack_name}-vX.Y.Z, would not be a valid git "
+            f"tag; use letters, digits, hyphens and underscores, such as MyPack"
+        )
+    return None
+
 
 class PackAlreadyExists(Exception):
     """Raised when `create` is asked to scaffold over an existing pack.
@@ -91,24 +126,15 @@ class PackTemplate:
         """
         self.config = self._load_config(config_path)
         self._repo_root = Path(config_path).resolve().parent
-        raw_packs_dir = self.config.get("packs_directory", "Packs")
-        resolved_packs = (self._repo_root / raw_packs_dir).resolve()
-        try:
-            resolved_packs.relative_to(self._repo_root)
-        except ValueError:
-            raise ValueError(
-                f"packs_directory '{raw_packs_dir}' resolves outside the content repository"
-            )
-        self.packs_dir = resolved_packs
+        self.packs_dir = directory_inside(
+            config_path, self._repo_root, "packs_directory",
+            self.config.get("packs_directory", "Packs"),
+        )
         self.defaults = self.config.get("defaults", {})
 
     def _load_config(self, config_path: str) -> dict:
-        """Load configuration from YAML file."""
-        path = Path(config_path)
-        if path.exists():
-            with open(path, "r", encoding="utf-8") as f:
-                return yaml.safe_load(f) or {}
-        return {}
+        """Load configuration from YAML file; raises InvalidConfig."""
+        return load_config(config_path)
 
     def create_pack(
         self,
@@ -140,12 +166,21 @@ class PackTemplate:
         Raises:
             PackAlreadyExists: If the pack is already there and force is False.
         """
+        problem = pack_name_problem(pack_name)
+        if problem:
+            raise ValueError(f"Invalid pack name: '{pack_name}' - {problem}")
         pack_path = (self.packs_dir / pack_name).resolve()
         try:
             pack_path.relative_to(self.packs_dir)
         except ValueError:
             raise ValueError(
-                f"pack_name '{pack_name}' resolves outside the packs directory"
+                f"Invalid pack name '{pack_name}': it points outside "
+                f"{self.packs_dir.name}/. Give the pack's folder name, for "
+                f"example MyPack."
+            )
+        if pack_path == self.packs_dir:
+            raise ValueError(
+                f"Invalid pack name: '{pack_name}' - give the pack a name, such as MyPack"
             )
         # Refuse an existing pack rather than scaffolding over it. This used
         # to overwrite pack_metadata.json and README.md unconditionally, so a
@@ -155,7 +190,7 @@ class PackTemplate:
         # reported success.
         if not force and (pack_path / "pack_metadata.json").exists():
             raise PackAlreadyExists(
-                f"{pack_name} already exists at {pack_path}"
+                f"{pack_name} already exists at {display_path(pack_path)}"
             )
 
         pack_path.mkdir(parents=True, exist_ok=True)
@@ -170,11 +205,18 @@ class PackTemplate:
 
         self._create_readme(pack_path, pack_name, description)
 
-        self._create_pack_ignore(pack_path)
+        # --force replaces the metadata and README only. The ignore files and
+        # the credit are the author's: replacing them dropped ignore entries,
+        # emptied the secrets allow-list and restored the default credit,
+        # under a plain [OK].
+        if not (pack_path / ".pack-ignore").exists():
+            self._create_pack_ignore(pack_path)
 
-        self._create_secrets_ignore(pack_path)
+        if not (pack_path / ".secrets-ignore").exists():
+            self._create_secrets_ignore(pack_path)
 
-        self._create_contributors(pack_path)
+        if not (pack_path / "CONTRIBUTORS.json").exists():
+            self._create_contributors(pack_path)
 
         if include_author_image:
             self._create_author_image(pack_path)
@@ -193,7 +235,6 @@ class PackTemplate:
             gitkeep = dir_path / ".gitkeep"
             gitkeep.touch()
 
-        click.echo(f"Created pack: {pack_path}")
         return pack_path
 
     def _create_author_image(self, pack_path: Path) -> None:
@@ -254,7 +295,7 @@ class PackTemplate:
         """Create README.md file."""
         readme_content = f"""# {pack_name}
 
-{description or 'Content pack for Cortex Platform.'}
+{description or f'{pack_name} content pack'}
 
 ## Overview
 
@@ -308,7 +349,7 @@ Upload the pack zip file to your Cortex Platform instance.
 
 ## Requirements
 
-- Cortex Platform version 6.0 or later
+- Cortex Platform {HOUSE_FROM_VERSION} or later
 
 ## Support
 

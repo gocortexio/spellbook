@@ -21,6 +21,9 @@ dependencies = [
     # content unit tests use.
     "pytest>=8.0",
     "pytest-mock>=3.14",
+    # The requests_mock fixture, which demisto/content's integration tests
+    # use widely; without it they error at setup in the test sandbox.
+    "requests-mock>=1.12",
 ]
 
 [tool.hatch.version]

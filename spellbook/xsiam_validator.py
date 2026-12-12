@@ -21,6 +21,7 @@ from .modeling_importer import (
     SCHEMA_FILE_VALID_ATTRIBUTES_TYPE,
     extract_datasets,
 )
+from . import HOUSE_FROM_VERSION
 from .xdm_fields import scan_unmappable_fields
 
 
@@ -90,6 +91,17 @@ SUPPORTED_MODULES = frozenset({
 # demisto-sdk's name for the pack attribution file. The SDK reads it as a
 # flat List[str] of contributor names; any other shape is unreadable to it.
 CONTRIBUTORS_FILENAME = "CONTRIBUTORS.json"
+
+# The UTF-8 byte-order mark Windows PowerShell 5.1's `Set-Content -Encoding
+# utf8` and many Windows editors write. demisto-sdk's JSON reader does not
+# skip it: it reports "Expected object or value" and reads the file as empty,
+# so a pack_metadata.json carrying one makes the SDK take the pack for no
+# content and validate nothing in it, while it still exits 0.
+UTF8_BOM = b"\xef\xbb\xbf"
+BOM_REMEDIATION = (
+    "save it as UTF-8 without a byte-order mark. Windows PowerShell 5.1's "
+    "Set-Content -Encoding utf8 adds one; [IO.File]::WriteAllText does not"
+)
 
 # The value the scaffold used to write into a trigger's playbook_id. A trigger
 # carrying it binds to nothing, and nothing else in the chain says so.
@@ -220,6 +232,17 @@ PACK_DESC_DEPRECATED = (
 # items of any kind, so these are left out when deciding whether it has any.
 RN_NON_CONTENT_DIRS = {"ReleaseNotes", "doc_files", "doc_imgs", "test_data"}
 
+# What each strict model checks, in words: its class name means nothing to an
+# author.
+STRICT_MODEL_KINDS = {
+    "CorrelationRules": "correlation rule",
+    "ModelingRules": "modelling rule",
+    "ParsingRules": "parsing rule",
+}
+
+# The summon subcommand that writes a rule's whole file set, by folder.
+SUMMON_SUBCOMMANDS = {"ParsingRules": "parsing", "ModelingRules": "datamodel"}
+
 STRICT_MODEL_SOURCES = {
     "CorrelationRules": (
         "demisto_sdk.commands.content_graph.strict_objects.correlation_rule",
@@ -292,6 +315,31 @@ class ValidationRule:
     severity: str = "error"
     consequence: str = ""
     remediation: str = ""
+
+
+def _json_kind(value) -> str:
+    """Name a parsed JSON value's type as JSON does: dict was an object."""
+    if isinstance(value, dict):
+        return "an object"
+    if isinstance(value, list):
+        return "an array"
+    if isinstance(value, bool):
+        return "a boolean"
+    if isinstance(value, (int, float)):
+        return "a number"
+    if isinstance(value, str):
+        return "a string"
+    return "null" if value is None else type(value).__name__
+
+
+def _json_value(value) -> str:
+    """Show a parsed JSON value as JSON writes it, not as Python's repr."""
+    if value == "":
+        return "an empty string"
+    try:
+        return json.dumps(value, ensure_ascii=False)
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def check_modeling_rule_activation(pack_path: Path) -> list[ValidationIssue]:
@@ -372,17 +420,17 @@ def check_modeling_rule_activation(pack_path: Path) -> list[ValidationIssue]:
             f"{name} -> {', '.join(datasets) if datasets else 'no dataset found'}"
             for name, datasets in colliding
         )
+        # "share no fromversion declared" read as having none in common.
         named = (
-            f"fromversion {version}" if version else "no fromversion declared"
+            f"share fromversion {version}" if version else "declare no fromversion"
         )
         issues.append(ValidationIssue(
             rule_name="modeling_rules_collide",
             severity="error",
             file_path=str(rules_dir.relative_to(pack_path.parent)),
             message=(
-                f"{len(colliding)} modelling rule directories share {named}: "
-                f"{listing}. Only one will activate on the tenant; the others "
-                f"install, bind to their datasets and model nothing"
+                f"{len(colliding)} modelling rule directories {named}: "
+                f"{listing}"
             ),
             consequence=(
                 "only one activates on the tenant; the rest register against "
@@ -452,8 +500,9 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                 "with an error naming no field"
             ),
             remediation=remediation or (
-                "re-import the rule with `summon datamodel`, which regenerates "
-                "the schema from the .xif"
+                f"re-import the rule with `spellbook summon datamodel "
+                f"{pack_path.name}` (the .xif text on stdin), which regenerates "
+                f"the schema from it"
             ),
         )
 
@@ -474,8 +523,7 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
             issues.append(fail(
                 schema_path,
-                f"is not valid JSON: {error}. Upload would fail on this with "
-                f"an unhandled traceback naming no file",
+                f"is not valid JSON: {error}",
             ))
             continue
 
@@ -483,7 +531,7 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
             issues.append(fail(
                 schema_path,
                 f"root must be an object keyed by dataset, not "
-                f"{type(data).__name__}",
+                f"{_json_kind(data)}",
             ))
             continue
 
@@ -547,9 +595,10 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                             f"{', '.join(unmodelled)} but the schema declares "
                             f"no columns for them",
                             remediation=(
-                                "add a top-level key per dataset, or re-import "
-                                "with `summon datamodel`, which writes every "
-                                "dataset the rule declares"
+                                f"add a top-level key per dataset, or re-import "
+                                f"with `spellbook summon datamodel "
+                                f"{pack_path.name}` (the .xif text on stdin), "
+                                f"which writes every dataset the rule declares"
                             ),
                         ))
 
@@ -558,7 +607,7 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                 issues.append(fail(
                     schema_path,
                     f"dataset '{dataset}' must map to an object of columns, "
-                    f"not {type(columns).__name__}",
+                    f"not {_json_kind(columns)}",
                 ))
                 continue
 
@@ -573,8 +622,8 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                     found = (
                         f"an empty '{SCHEMA_DATASET_DESCRIPTION_KEY}'"
                         if isinstance(attributes, str)
-                        else f"a '{SCHEMA_DATASET_DESCRIPTION_KEY}' of type "
-                             f"{type(attributes).__name__}"
+                        else f"a '{SCHEMA_DATASET_DESCRIPTION_KEY}' that is "
+                             f"{_json_kind(attributes)}"
                     )
                     issues.append(fail(
                         schema_path,
@@ -597,7 +646,7 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                     issues.append(fail(
                         schema_path,
                         f"column '{where}' must be an object with 'type' and "
-                        f"'is_array', not {type(attributes).__name__}",
+                        f"'is_array', not {_json_kind(attributes)}",
                     ))
                     continue
 
@@ -606,15 +655,18 @@ def check_modeling_schemas(pack_path: Path) -> list[ValidationIssue]:
                     valid = ", ".join(sorted(SCHEMA_FILE_VALID_ATTRIBUTES_TYPE))
                     issues.append(fail(
                         schema_path,
-                        f"column '{where}' has type {column_type!r}; "
-                        f"demisto-sdk accepts only {valid}",
+                        (f"column '{where}' has type {_json_value(column_type)}"
+                         if "type" in attributes else
+                         f"column '{where}' has no 'type'")
+                        + f"; demisto-sdk accepts only {valid}",
                     ))
 
                 if not isinstance(attributes.get("is_array"), bool):
                     issues.append(fail(
                         schema_path,
                         f"column '{where}' needs a boolean 'is_array', "
-                        f"found {attributes.get('is_array')!r}",
+                        + (f"found {_json_value(attributes['is_array'])}"
+                           if "is_array" in attributes else "and has none"),
                     ))
 
     return issues
@@ -884,9 +936,20 @@ class XSIAMValidator:
                         "ST110",
                     ))
 
+            valid = ", ".join(sorted(SUPPORTED_MODULES))
             for where, value, line, codes in declarations:
                 if value is None:
                     continue
+                consequence = (
+                    f"demisto/content's CI accepts only demisto-sdk's "
+                    f"module names there and fails the pull request "
+                    f"({codes}); licence codes such as C1 or X1 are not "
+                    f"modules, and no merged integration uses them"
+                )
+                remediation = (
+                    "replace them with module names - an XSIAM collector "
+                    f"takes [xsiam]; the valid modules are {valid}"
+                )
                 if isinstance(value, list):
                     invalid = [
                         str(v) for v in value
@@ -900,23 +963,22 @@ class XSIAMValidator:
                     )
                 else:
                     message = f"{where} is '{value}', not a list of module names"
+                    if isinstance(value, str) and value in SUPPORTED_MODULES:
+                        # A module name already, only not in a list.
+                        consequence = (
+                            f"demisto-sdk reads supportedModules only as a "
+                            f"list, and demisto/content's CI fails the pull "
+                            f"request ({codes})"
+                        )
+                        remediation = f"write it as a list, e.g. [{value}]"
                 issues.append(ValidationIssue(
                     rule_name="supported_modules_invalid",
                     severity="error",
                     file_path=str(yml_path.relative_to(pack_path.parent)),
                     line_number=line,
                     message=message,
-                    consequence=(
-                        f"demisto/content's CI accepts only demisto-sdk's "
-                        f"module names there and fails the pull request "
-                        f"({codes}); licence codes such as C1 or X1 are not "
-                        f"modules, and no merged integration uses them"
-                    ),
-                    remediation=(
-                        "replace them with module names - an XSIAM collector "
-                        "takes [xsiam]; the valid modules are "
-                        f"{', '.join(sorted(SUPPORTED_MODULES))}"
-                    ),
+                    consequence=consequence,
+                    remediation=remediation,
                 ))
         return issues
 
@@ -968,16 +1030,34 @@ class XSIAMValidator:
                 remediation="fix the file's permissions or encoding",
             )]
 
+        # spellbook reads past a BOM; demisto-sdk does not, and then checks
+        # nothing in the pack. Reported, and the checks below still run.
+        bom = []
+        if path.read_bytes().startswith(UTF8_BOM):
+            bom = [ValidationIssue(
+                rule_name="pack_metadata_unreadable",
+                severity="error",
+                file_path=relative,
+                message=(
+                    "starts with a UTF-8 byte-order mark, which demisto-sdk "
+                    "cannot read"
+                ),
+                consequence=(
+                    "demisto-sdk cannot read the pack, so validate checks "
+                    "nothing in it, and build and upload refuse it"
+                ),
+                remediation=BOM_REMEDIATION,
+            )]
+
         if not content.strip():
-            return [ValidationIssue(
+            return bom + [ValidationIssue(
                 rule_name="pack_metadata_unreadable",
                 severity="error",
                 file_path=relative,
                 message="is empty",
                 consequence=(
-                    "an empty file parses as nothing, so the pack has no "
-                    "version and builds to a zip named for a version it does "
-                    "not have"
+                    "demisto-sdk cannot read the pack, so it validates nothing "
+                    "in it, and build and upload refuse it"
                 ),
                 remediation="restore the metadata, or re-scaffold the pack",
             )]
@@ -985,30 +1065,29 @@ class XSIAMValidator:
         try:
             data = json.loads(content)
         except json.JSONDecodeError as error:
-            return [ValidationIssue(
+            return bom + [ValidationIssue(
                 rule_name="pack_metadata_unreadable",
                 severity="error",
                 file_path=relative,
                 message=f"is not valid JSON: {error}",
                 consequence=(
-                    "validate used to pass this, and build then emitted a zip "
-                    "named for the wrong version; the platform cannot install "
-                    "the pack either way"
+                    "demisto-sdk cannot read the pack, so it validates nothing "
+                    "in it, and build and upload refuse it"
                 ),
                 remediation="correct the JSON - a trailing comma is the usual cause",
             )]
 
         if not isinstance(data, dict):
-            return [ValidationIssue(
+            return bom + [ValidationIssue(
                 rule_name="pack_metadata_unreadable",
                 severity="error",
                 file_path=relative,
-                message=f"must be a JSON object, not {type(data).__name__}",
+                message=f"must be a JSON object, not {_json_kind(data)}",
                 consequence="every consumer reads it as a mapping and fails",
                 remediation="wrap the content in a single top-level object",
             )]
 
-        return []
+        return bom
 
     def _check_pack_categories(self, pack_path: Path) -> list[ValidationIssue]:
         """Check the pack declares at least one marketplace category.
@@ -1035,7 +1114,7 @@ class XSIAMValidator:
             return []
 
         try:
-            metadata = json.loads(metadata_path.read_text(encoding="utf-8"))
+            metadata = json.loads(metadata_path.read_text(encoding="utf-8-sig"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             # Reported by _check_pack_metadata_readable, which runs first.
             # Do not duplicate it here with a worse message.
@@ -1166,6 +1245,24 @@ class XSIAMValidator:
                 ),
             )]
 
+        # Before parsing: json names a BOM only as "decode using utf-8-sig",
+        # and the fix it implies - a flat array of names - is already there.
+        if path.read_bytes().startswith(UTF8_BOM):
+            return [ValidationIssue(
+                rule_name="invalid_contributors",
+                severity="error",
+                file_path=relative,
+                message=(
+                    "starts with a UTF-8 byte-order mark, which demisto-sdk "
+                    "cannot read"
+                ),
+                consequence=(
+                    "demisto-sdk reads the file as empty, and the marketplace "
+                    "renders no contributor list"
+                ),
+                remediation=BOM_REMEDIATION,
+            )]
+
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (json.JSONDecodeError, UnicodeDecodeError) as error:
@@ -1191,7 +1288,7 @@ class XSIAMValidator:
                 file_path=relative,
                 message=(
                     f"must be a JSON array of names, not "
-                    f"{type(data).__name__}"
+                    f"{_json_kind(data)}"
                 ),
                 consequence=(
                     "demisto-sdk reads this file as a list of strings; the "
@@ -1218,7 +1315,7 @@ class XSIAMValidator:
                 file_path=relative,
                 message=(
                     f"every entry must be a non-empty name string; found "
-                    f"{offenders[0]!r}"
+                    f"{_json_value(offenders[0])}"
                 ),
                 consequence="the marketplace cannot render the contributor list",
                 remediation="replace the entry with a contributor's name",
@@ -1285,8 +1382,10 @@ class XSIAMValidator:
                         ),
                         remediation=(
                             f"add {descriptor.name} beside the .xif, or "
-                            f"re-import the rule with `summon`, which writes "
-                            f"the whole file set"
+                            f"re-import the rule with `spellbook summon "
+                            f"{SUMMON_SUBCOMMANDS[content_type]} "
+                            f"{pack_path.name}` (the .xif text on stdin), "
+                            f"which writes the whole file set"
                         ),
                     ))
                     continue
@@ -1310,7 +1409,8 @@ class XSIAMValidator:
                         ),
                         remediation=(
                             f"add {schema.name}, or re-import with "
-                            f"`summon datamodel`, which generates it"
+                            f"`spellbook summon datamodel {pack_path.name}` "
+                            f"(the .xif text on stdin), which generates it"
                         ),
                     ))
 
@@ -1348,6 +1448,16 @@ class XSIAMValidator:
 
                 if file_path.suffix not in allowed_suffixes:
                     allowed = ", ".join(sorted(allowed_suffixes))
+                    if len(allowed_suffixes) == 1:
+                        # One suffix, so the name it needs is known, prefix
+                        # included. Rule.yml.bak's stem already ends .yml.
+                        suffix = next(iter(allowed_suffixes))
+                        stem = file_path.stem.removesuffix(suffix)
+                        if not stem.startswith(f"{pack_name}_"):
+                            stem = f"{pack_name}_{stem}"
+                        target = f"{stem}{suffix}"
+                    else:
+                        target = f"a {allowed} file"
                     issues.append(ValidationIssue(
                         rule_name="xsiam_filename_suffix",
                         severity="warning",
@@ -1359,7 +1469,7 @@ class XSIAMValidator:
                             "the official content store rejects other suffixes"
                         ),
                         remediation=(
-                            f"rename it to one of {allowed}, or move it out of "
+                            f"rename it to {target}, or move it out of "
                             f"{content_type}"
                         ),
                     ))
@@ -1469,6 +1579,7 @@ class XSIAMValidator:
                     if not callable(errors):
                         continue
                     relative_path = str(file_path.relative_to(pack_path.parent))
+                    kind = STRICT_MODEL_KINDS[content_type]
                     for error in errors():
                         field = ".".join(str(part) for part in error.get("loc", ()))
                         if self._is_known_model_gap(field, error, data):
@@ -1483,10 +1594,10 @@ class XSIAMValidator:
                             ),
                             consequence=(
                                 f"demisto/content's CI checks the item against "
-                                f"{model.__name__} (ST110), so a pull request "
-                                f"carrying it fails there"
+                                f"demisto-sdk's {kind} model (ST110), so a pull "
+                                f"request carrying it fails there"
                             ),
-                            remediation="correct the field to match the model",
+                            remediation=_strict_model_fix(field, error, kind),
                         ))
 
         return issues
@@ -1613,7 +1724,9 @@ class XSIAMValidator:
                         "tools in the chain mis-handle the path before it "
                         "gets that far"
                     ),
-                    remediation="rename it using underscores or hyphens only"
+                    # Not hyphens: after the required `<Pack>_` prefix they
+                    # trip filename_mixed_separators.
+                    remediation="replace each space with an underscore"
                     ))
                 
                 # Check for mixed separators (both underscore and hyphen)
@@ -1738,6 +1851,28 @@ class XSIAMValidator:
                 lines.extend(render_issue(issue, "WARN"))
 
         return "\n".join(lines)
+
+
+def _strict_model_fix(field: str, error: dict, kind: str) -> str:
+    """Say what to do about one strict-model error: remove, add or change.
+
+    One "correct the field to match the model" served all three, though an
+    extra field needs removing and a missing one adding.
+    """
+    parent, _, name = field.rpartition(".")
+    where = f"under `{parent}`" if parent else "at the root"
+    error_type = error.get("type", "")
+    if error_type == "value_error.extra":
+        return f"remove `{name}` {where}; demisto-sdk's {kind} model has no such field"
+    if error_type == "value_error.missing":
+        example = (
+            f", e.g. `fromversion: {HOUSE_FROM_VERSION}`" if name == "fromversion" else ""
+        )
+        return f"add `{name}` {where}{example}"
+    return (
+        f"change `{name}` {where} to a value demisto-sdk's {kind} model "
+        f"accepts ({error.get('msg', 'schema mismatch')})"
+    )
 
 
 def render_issue(issue: ValidationIssue, label: str) -> list[str]:
@@ -1946,8 +2081,10 @@ def _suppressed_codes(pack_path: Path) -> tuple[set[str], dict[str, list[str]]]:
 
     Values are read raw. A default ConfigParser expands `%` in every value
     items() returns, so a `reason=100% generated` beside an ignore line raised
-    InterpolationSyntaxError out of validate, build and upload alike; the SDK
-    reads only the ignore value itself, which never holds one. A file this
+    InterpolationSyntaxError out of validate, build and upload alike. The SDK
+    expands only what it reads: a [file:] section's ignore value, and the
+    [pack] section's values up to and including ignore=. A `%` there crashes
+    it, which pack_ignore_percent_issue reports before it runs. A file this
     cannot read suppresses nothing, here as at parser.read.
     """
     pack_ignore = pack_path / ".pack-ignore"
@@ -1976,6 +2113,52 @@ def _suppressed_codes(pack_path: Path) -> tuple[set[str], dict[str, list[str]]]:
     except configparser.Error:
         return set(), {}
     return pack_codes, file_codes
+
+
+def pack_ignore_percent_issue(pack_path: Path) -> ValidationIssue | None:
+    """A `%` in .pack-ignore's [pack] section that demisto-sdk cannot read, or None.
+
+    The SDK reads the [pack] section's values in order, expanding `%` as a
+    default ConfigParser does, until it reaches ignore=
+    (Pack.pack_level_ignored_errors). A lone `%` in any value up to and
+    including that one raises InterpolationSyntaxError, and the SDK crashes
+    before it checks anything - in the official content pipeline as here -
+    with an sdk_crashed that names no file. Editing the file is the only fix.
+    Values after ignore=, and [file:] sections, it never expands that way.
+    """
+    pack_ignore = pack_path / ".pack-ignore"
+    if not pack_ignore.is_file():
+        return None
+    parser = configparser.ConfigParser(allow_no_value=True)
+    try:
+        parser.read(pack_ignore, encoding="utf-8")
+    except (configparser.Error, UnicodeDecodeError):
+        return None
+    if not parser.has_section("pack"):
+        return None
+    for key in parser["pack"]:
+        try:
+            parser.get("pack", key)
+        except configparser.InterpolationError:
+            raw = parser.get("pack", key, raw=True)
+            return ValidationIssue(
+                rule_name="pack_ignore_percent",
+                severity="error",
+                file_path=f"{pack_path.name}/.pack-ignore",
+                message=(
+                    f"a '%' in the [pack] section ({key}={raw}) stops demisto-sdk "
+                    f"reading the file"
+                ),
+                consequence=(
+                    "demisto-sdk reads [pack] values up to ignore= with '%' "
+                    "expansion, so it crashes before it checks anything, as the "
+                    "official content pipeline does"
+                ),
+                remediation="write it as '%%', remove it, or put the ignore= line first",
+            )
+        if key == "ignore":
+            return None
+    return None
 
 
 # Code files that make a script package code-backed. A test module is not the
@@ -2135,6 +2318,20 @@ def check_docker_images(pack_path: Path) -> list[ValidationIssue]:
                         f"matching `dockerimage`"
                     )
 
+            # The author meant to suppress it and the space defeats them,
+            # here as upstream; say so rather than leave it unexplained.
+            for section in (yml_path.name, relative):
+                codes = file_codes.get(section, [])
+                if DOCKER_IMAGE_SDK_CODE in (code.strip() for code in codes):
+                    remediation += (
+                        f". To suppress it instead: .pack-ignore's "
+                        f"[file:{section}] lists ' {DOCKER_IMAGE_SDK_CODE}' "
+                        f"with a space after the comma, which demisto-sdk does "
+                        f"not match - write ignore="
+                        f"{','.join(code.strip() for code in codes)}"
+                    )
+                    break
+
             issues.append(ValidationIssue(
                 rule_name="missing_docker_image",
                 severity="error",
@@ -2190,7 +2387,7 @@ def check_llm_script_marketplaces(pack_path: Path) -> list[ValidationIssue]:
     pack_marketplaces = None
     pack_declares = False
     try:
-        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8"))
+        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError):
         metadata = None
     if isinstance(metadata, dict):
@@ -2254,12 +2451,15 @@ def check_llm_script_marketplaces(pack_path: Path) -> list[ValidationIssue]:
                 f"add `marketplaces:` with the single entry `- platform` at the "
                 f"root of {file_name}; leave the pack's marketplaces alone, its "
                 f"other items need them"
+                if pack_declares else
+                f"add `marketplaces:` with the single entry `- platform` at the "
+                f"root of {file_name}, and give pack_metadata.json a "
+                f"marketplaces list (PA107 requires one)"
             )
 
         consequence = (
             "demisto/content's CI rejects it as AG101, which cannot be "
-            "ignored; spellbook's demisto-sdk run never executes AG101 "
-            "because it is gated to git-added/modified files"
+            "ignored"
         )
         if XSIAM_MARKETPLACE in effective:
             consequence += (
@@ -2571,7 +2771,7 @@ def check_release_notes(pack_path: Path) -> list[ValidationIssue]:
         List of validation issues found.
     """
     try:
-        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8"))
+        metadata = json.loads((pack_path / "pack_metadata.json").read_text(encoding="utf-8-sig"))
     except (OSError, UnicodeDecodeError, ValueError):
         # Unreadable metadata is pack_metadata_unreadable's to report.
         return []

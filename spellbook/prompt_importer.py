@@ -35,7 +35,7 @@ import yaml
 from yaml.reader import Reader
 
 from . import PROMPT_FROM_VERSION
-from .rule_importer import RuleImporterBase
+from .rule_importer import RuleImporterBase, symlink_refusal
 from .xsiam_validator import FROMVERSION_PATTERN
 
 
@@ -116,6 +116,13 @@ NON_ITEM_DIRECTORIES = {
 # A file of one of these kinds in Scripts/<name>/ makes it a code script's
 # package, which a prompt must not replace.
 CODE_SUFFIXES = (".py", ".js", ".ps1")
+
+# What an option value holds in place of a byte that is not UTF-8 when it came
+# through `docker run`: Docker decodes the command line as UTF-8 before the
+# container starts, so the byte never reaches spellbook to be refused as such,
+# and the value would be written with U+FFFD in it. An option value is typed,
+# not copied from a file, so it has no other likely source.
+DOCKER_REPLACEMENT_CHARACTER = "\ufffd"
 
 # How a prompt script declares itself. Anchored at the start of a line, where
 # no line of a prompt can sit: every line of the block is indented.
@@ -203,7 +210,8 @@ class PromptScriptImporter(RuleImporterBase):
             ValueError: If an option is unusable, the prompt cannot be stored
                 exactly as given, the target pack is missing or unsafe to
                 write to, or the name would replace a code script or one
-                whose name differs from it only in case.
+                whose name differs from it only in case, or is already
+                another script's id.
         """
         prompt = self.normalise_prompt(prompt_text)
         if not prompt.strip():
@@ -231,6 +239,11 @@ class PromptScriptImporter(RuleImporterBase):
         output_path = output_path if output_path is not None else (
             f"{name}.{DEFAULT_OUTPUT_LEAF}"
         )
+        if not output_path:
+            raise ValueError(
+                "Output path is empty; give a context path with no spaces, "
+                f"for example {name}.{DEFAULT_OUTPUT_LEAF}"
+            )
         if not output_path.strip() or re.search(r"\s", output_path):
             raise ValueError(
                 f"Output path {output_path!r} must be a context path with no spaces, "
@@ -246,6 +259,12 @@ class PromptScriptImporter(RuleImporterBase):
         for label, value in texts.items():
             if value is not None:
                 self.check_characters(value, label)
+        for label, value in {**texts, "--output-path": output_path}.items():
+            if value is not None and DOCKER_REPLACEMENT_CHARACTER in value:
+                raise ValueError(
+                    f"{label} holds U+FFFD, the character Docker puts in place "
+                    "of a byte that is not UTF-8. Give it as UTF-8."
+                )
 
         pack_path = self.packs_dir / pack_name
         if not pack_path.exists():
@@ -253,19 +272,14 @@ class PromptScriptImporter(RuleImporterBase):
 
         scripts_dir = pack_path / "Scripts"
         if scripts_dir.is_symlink():
-            raise ValueError(
-                "Scripts directory is a symlink; refusing to write "
-                "through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal("Scripts"))
 
         package_dir = scripts_dir / name
-        self._assert_within(package_dir, pack_path)
         if package_dir.is_symlink():
-            raise ValueError(
-                f"Package directory '{name}' is a symlink; refusing to "
-                "write through it to prevent path escape"
-            )
+            raise ValueError(symlink_refusal(f"Scripts/{name}"))
+        self._assert_within(package_dir, pack_path)
         self._refuse_what_a_prompt_must_not_replace(scripts_dir, name)
+        self._refuse_a_taken_id(scripts_dir, name)
 
         document = self.build_document(
             prompt=prompt,
@@ -383,7 +397,7 @@ class PromptScriptImporter(RuleImporterBase):
         too, but only as a parse error.
         """
         for number, line in enumerate(text.split("\n"), start=1):
-            where = f"line {number} of {label}" if line_numbers else label
+            where = f"Line {number} of {label}" if line_numbers else label
             for char in line:
                 # A byte that is not UTF-8, decoded with surrogateescape as the
                 # image's locale decodes argv and stdin: not a control character.
@@ -669,6 +683,32 @@ class PromptScriptImporter(RuleImporterBase):
                 f"script. Choose another --name, or remove Scripts/{name}/ first."
             )
 
+    def _refuse_a_taken_id(self, scripts_dir: Path, name: str) -> None:
+        """Refuse a name another script in Scripts/ already has as its id.
+
+        The name becomes the new script's id, and the script it would replace,
+        Scripts/<name>/<name>.yml, is the only one allowed to hold it already.
+        Checking the folder alone missed a flat unified script
+        (Scripts/script-<name>.yml) and any script whose folder is named
+        differently: the prompt was written beside it with the same id.
+        """
+        if not scripts_dir.is_dir():
+            return
+        own = scripts_dir / name / f"{name}.yml"
+        candidates = sorted(scripts_dir.glob("*.yml")) + sorted(scripts_dir.glob("*/*.yml"))
+        for path in candidates:
+            if path == own or not path.is_file():
+                continue
+            if _declared_script_id(path) != name:
+                continue
+            kind = "a prompt script" if _declares_isllm(path) else "a code script"
+            relative = path.relative_to(scripts_dir).as_posix()
+            raise ValueError(
+                f"Scripts/{relative} is {kind} whose id is already {name!r}, and "
+                "two scripts in a pack cannot share an id. Choose another "
+                "--name, or remove that script first."
+            )
+
     def _validate_name(self, name: str) -> None:
         """Reject a script name that is unsafe as a path or fails the SDK."""
         if not name or not SCRIPT_NAME_PATTERN.fullmatch(name):
@@ -728,6 +768,22 @@ def _declared_fromversion(path: Path) -> str | None:
     if isinstance(version, str) and VERSION_PATTERN.fullmatch(version):
         return version
     return None
+
+
+def _declared_script_id(path: Path) -> str | None:
+    """Return the commonfields.id a script YAML declares, or None.
+
+    None for a file that cannot be read or parsed as a script: one midway
+    through an edit cannot be compared, and is left to validate.
+    """
+    try:
+        data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, yaml.YAMLError):
+        return None
+    if not isinstance(data, dict) or not isinstance(data.get("commonfields"), dict):
+        return None
+    script_id = data["commonfields"].get("id")
+    return str(script_id) if script_id is not None else None
 
 
 def _declares_isllm(path: Path) -> bool:
